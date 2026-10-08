@@ -57,7 +57,7 @@ frontend_assets_current=false
 if backend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:8188/api/v1/health 2>/dev/null); then
   if [[ "$backend_body" == *'"service":"commerce-api"'* ]]; then
     backend_ready=true
-    if [[ "$backend_body" == *'"build":"2026-10-08-cart-selection-v2"'* ]]; then backend_build_current=true; fi
+    if [[ "$backend_body" == *'"build":"2026-10-08-returns-v1"'* ]]; then backend_build_current=true; fi
   fi
 fi
 if frontend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:5166/ 2>/dev/null); then

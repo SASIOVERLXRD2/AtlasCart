@@ -168,6 +168,30 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual([item['product']['id'] for item in cart.json()['data']['items']], [products[0]['id']])
         self.assertEqual(self.client.get('/api/v1/auth/me', headers=self.consumer_headers).status_code, 200)
 
+    def test_return_review_refund_and_inventory_restock(self):
+        product = self.client.get('/api/v1/store/products').json()['data'][0]
+        before = product['stock']
+        order = self.client.post('/api/v1/store/orders', json={'region':'CN','items':[{'product_id':product['id'],'quantity':1}], 'customer_name':'售后用户','address':'上海市浦东新区1号','email':'demo@example.com'}).json()['data']
+        created = self.client.post(f"/api/v1/store/orders/{order['id']}/returns", json={'email':'demo@example.com','reason':'商品不合适'})
+        self.assertEqual(created.status_code, 200); return_id = created.json()['data']['id']
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status", headers=self.merchant_headers, json={'status':'SHIPPED'}).status_code, 409)
+        pending = self.client.get('/api/v1/merchant/returns', headers=self.merchant_headers).json()['data'][0]
+        self.assertEqual(pending['status'], 'REQUESTED'); self.assertEqual(pending['version'], 1)
+        approved = self.client.patch(f'/api/v1/merchant/returns/{return_id}/review', headers=self.merchant_headers, json={'decision':'APPROVED','note':'符合退货政策','expected_version':1})
+        self.assertEqual(approved.status_code, 200); self.assertEqual(approved.json()['data']['status'], 'APPROVED')
+        duplicate_review = self.client.patch(f'/api/v1/merchant/returns/{return_id}/review', headers=self.merchant_headers, json={'decision':'REJECTED','note':'重复操作','expected_version':1})
+        self.assertEqual(duplicate_review.status_code, 409)
+        refunded = self.client.post(f'/api/v1/merchant/returns/{return_id}/refund', headers=self.merchant_headers, json={'expected_version':2,'restock':True,'note':'确认退款并回补库存'})
+        self.assertEqual(refunded.status_code, 200); self.assertEqual(refunded.json()['data']['status'], 'REFUNDED')
+        self.assertEqual(self.client.get('/api/v1/store/returns').json()['data'][0]['status'], 'REFUNDED')
+        self.assertEqual(self.client.get(f'/api/v1/store/products/{product["id"]}').json()['data']['stock'], before)
+        self.assertEqual(self.client.post(f'/api/v1/merchant/returns/{return_id}/refund', headers=self.merchant_headers, json={'expected_version':3,'restock':True,'note':'重复退款'}).status_code, 409)
+        rejected_order = self.client.post('/api/v1/store/orders', json={'region':'CN','items':[{'product_id':product['id'],'quantity':1}], 'customer_name':'拒绝售后用户','address':'上海市浦东新区1号','email':'demo@example.com'}).json()['data']
+        rejected_id = self.client.post(f"/api/v1/store/orders/{rejected_order['id']}/returns", json={'email':'demo@example.com','reason':'改变主意'}).json()['data']['id']
+        self.assertEqual(self.client.patch(f'/api/v1/merchant/returns/{rejected_id}/review', headers=self.merchant_headers, json={'decision':'REJECTED','note':'不符合当前售后条件','expected_version':1}).json()['data']['status'], 'REJECTED')
+        rejected = next(item for item in self.client.get('/api/v1/store/returns').json()['data'] if item['id'] == rejected_id)
+        self.assertEqual(rejected['status'], 'REJECTED')
+
     def test_order_removes_only_ordered_cart_items(self):
         products = self.client.get('/api/v1/store/products').json()['data'][:2]
         self.assertEqual(self.client.put('/api/v1/store/cart', headers=self.consumer_headers, json={'region':'CN','items':[{'product_id':item['id'],'quantity':1} for item in products]}).status_code, 200)

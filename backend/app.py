@@ -16,11 +16,14 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StrictInt
 
+from backend import returns as returns_service
+from backend.returns import ReviewIn, RefundIn
+
 from backend.catalog import ProductCreate, ProductUpdate, create as create_catalog_product, migrate as migrate_catalog, set_status as set_catalog_status, update as update_catalog_product
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("ATLASCART_DB", str(ROOT / "data" / "shop.db")))
-BUILD_ID = "2026-10-08-cart-selection-v2"
+BUILD_ID = "2026-10-08-returns-v1"
 
 app = FastAPI(title="CrossBorder Agent Commerce API", version="1.0.0")
 app.add_middleware(
@@ -245,6 +248,7 @@ def init_db() -> None:
         """
     )
     migrate_catalog(conn)
+    returns_service.migrate(conn)
     order_columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
     if "user_id" not in order_columns:
         conn.execute("ALTER TABLE orders ADD COLUMN user_id TEXT")
@@ -606,11 +610,11 @@ def support_chat(request: Request, payload: SupportIn):
     if payload.order_id:
         order=conn.execute("SELECT * FROM orders WHERE id=? AND user_id=?",(payload.order_id,user["id"])).fetchone()
     if order and any(k in text for k in ["物流","包裹","发货","track","delivery"]):
-        status_map={"PAID":"已付款，商家正在准备发货","SHIPPED":"已发货，包裹正在运输中","COMPLETED":"已完成，包裹应已送达"}
+        status_map={"PAID":"已付款，商家正在准备发货","SHIPPED":"已发货，包裹正在运输中","COMPLETED":"已完成，包裹应已送达","REFUNDED":"已完成模拟退款"}
         answer=f"订单 {order['id']} 当前状态：{status_map.get(order['status'], order['status'])}。我已引用订单实时状态。"
         trace += ["读取订单实时状态","生成物流答复"]; confidence=0.97; escalate=False
     elif any(k in text for k in ["退货","退款","return","refund"]):
-        answer="符合条件的商品支持签收后 7 天内申请退货。请在订单卡片中提交原因，商家审核后会更新处理状态。"
+        answer="符合条件的商品支持签收后 7 天内申请整单退货。请在订单卡片提交原因，通过售后进度查看审核和模拟退款结果。"
         trace += ["匹配退换货政策","生成操作指引"]; confidence=0.92; escalate=False
     elif order:
         answer=f"我找到了订单 {order['id']}。关于商品参数、物流和退换货，你可以直接告诉我想确认的部分。"
@@ -623,22 +627,39 @@ def support_chat(request: Request, payload: SupportIn):
 
 @app.post("/api/v1/store/orders/{order_id}/returns")
 def request_return(request: Request, order_id: str, payload: ReturnIn):
-    user = require_user(request, ("consumer",)); conn=db(); order=conn.execute("SELECT * FROM orders WHERE id=? AND user_id=?",(order_id,user["id"])).fetchone()
-    if not order: conn.close(); raise HTTPException(404,"订单不存在")
-    if order["status"] not in {"PAID","SHIPPED","COMPLETED"}: conn.close(); raise HTTPException(409,"当前订单状态不支持退货")
-    existing=conn.execute("SELECT id FROM returns WHERE order_id=? AND status='REQUESTED'",(order_id,)).fetchone()
-    if existing: conn.close(); raise HTTPException(409,"该订单已有待处理退货申请")
-    return_id="RET-"+uuid.uuid4().hex[:8].upper(); created=now()
-    conn.execute("INSERT INTO returns VALUES(?,?,?,?,?,?,?)",(return_id,order_id,user["email"],payload.reason,"REQUESTED",created,created)); conn.commit(); conn.close()
-    return {"data":{"id":return_id,"order_id":order_id,"status":"REQUESTED","message":"退货申请已提交，商家将在 1 个工作日内审核。"}}
+    user = require_user(request, ("consumer",))
+    if payload.email.strip().lower() != user["email"]:
+        raise HTTPException(403, "退货申请必须使用当前登录账号")
+    conn = db()
+    try:
+        return_id = returns_service.request_return(conn, user, order_id, payload.reason, now())
+        conn.commit()
+        return {"data": {"id": return_id, "order_id": order_id, "status": "REQUESTED", "message": "退货申请已提交，请在售后进度中查看审核结果。"}}
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        conn.close()
+
+
+@app.get("/api/v1/store/returns")
+def consumer_returns(request: Request):
+    user = require_user(request, ("consumer",))
+    conn = db()
+    try:
+        return {"data": returns_service.list_returns(conn, user["id"])}
+    finally:
+        conn.close()
+
 
 @app.get("/api/v1/merchant/dashboard")
 def merchant_dashboard(request: Request):
     require_user(request, ("merchant",))
     conn=db(); products=conn.execute("SELECT COUNT(*) c, COALESCE(SUM(stock),0) stock FROM products WHERE status!='DELETED'").fetchone(); orders=conn.execute("SELECT * FROM orders").fetchall(); pending=conn.execute("SELECT COUNT(*) c FROM orders WHERE status IN ('PAID','SHIPPED')").fetchone(); conn.close()
     sales_by_currency={code: 0 for code in CURRENCY_MINOR_UNITS}
-    for order in orders: sales_by_currency[order["currency"]] += order["total"]
-    sales_cny=sum(to_cny_minor(order["total"], order["currency"]) for order in orders)
+    for order in orders:
+        if order["status"] != "REFUNDED":
+            sales_by_currency[order["currency"]] += order["total"]
+    sales_cny=sum(to_cny_minor(order["total"], order["currency"]) for order in orders if order["status"] != "REFUNDED")
     return {"data":{"products":products["c"],"stock":products["stock"],"orders":len(orders),"sales":sales_cny,"sales_by_currency":sales_by_currency,"pending":pending["c"],"currency":"CNY"}}
 
 @app.get("/api/v1/merchant/products")
@@ -763,18 +784,34 @@ def merchant_orders(request: Request):
 @app.patch("/api/v1/merchant/orders/{order_id}/status")
 def update_order_status(request: Request, order_id: str, payload: StatusIn):
     require_user(request, ("merchant",))
-    allowed={"PAID":"SHIPPED","SHIPPED":"COMPLETED","COMPLETED":"COMPLETED"}; conn=db(); row=conn.execute("SELECT status FROM orders WHERE id=?",(order_id,)).fetchone()
-    if not row: conn.close(); raise HTTPException(404,"订单不存在")
-    if allowed.get(row["status"]) != payload.status: conn.close(); raise HTTPException(409,f"订单不能从 {row['status']} 变更为 {payload.status}")
-    updated=now(); titles={"SHIPPED":("已发货","商家已交给物流，预计 5–8 天送达。"),"COMPLETED":("已完成","物流显示包裹已送达。")}
-    conn.execute("UPDATE orders SET status=?,updated_at=? WHERE id=?",(payload.status,updated,order_id)); conn.execute("INSERT INTO shipment_events(order_id,status,title,detail,created_at) VALUES(?,?,?,?,?)",(order_id,payload.status,*titles[payload.status],updated)); conn.commit(); conn.close(); return {"data":{"id":order_id,"status":payload.status}}
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT status FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "订单不存在")
+        if conn.execute("SELECT 1 FROM returns WHERE order_id=? AND status IN ('REQUESTED','APPROVED')", (order_id,)).fetchone():
+            raise HTTPException(409, "订单售后处理中，请先完成退货审核或退款")
+        allowed = {"PAID": "SHIPPED", "SHIPPED": "COMPLETED"}
+        if allowed.get(row["status"]) != payload.status:
+            raise HTTPException(409, f"订单不能从 {row['status']} 变更为 {payload.status}")
+        timestamp = now()
+        titles = {"SHIPPED": ("已发货", "商家已交给物流，预计 5–8 天送达。"), "COMPLETED": ("已完成", "物流显示包裹已送达。")}
+        conn.execute("UPDATE orders SET status=?,updated_at=? WHERE id=?", (payload.status, timestamp, order_id))
+        returns_service.event(conn, order_id, payload.status, *titles[payload.status], timestamp)
+        conn.commit()
+        return {"data": {"id": order_id, "status": payload.status}}
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        conn.close()
 
 @app.get("/api/v1/merchant/analytics/overview")
 def analytics(request: Request):
     require_user(request, ("merchant",))
     conn=db(); regions=[]
     for code, info in REGIONS.items():
-        rows=conn.execute("SELECT total,currency FROM orders WHERE region=?",(code,)).fetchall(); events=conn.execute("SELECT COUNT(*) c FROM events WHERE region=?",(code,)).fetchone(); sales_cny=sum(to_cny_minor(row["total"], row["currency"]) for row in rows); regions.append({"region":code,"name":info["name"],"orders":len(rows),"sales":sales_cny,"views":events["c"],"conversion":round(len(rows)/events["c"]*100,1) if events["c"] else 0})
+        rows=conn.execute("SELECT total,currency,status FROM orders WHERE region=?",(code,)).fetchall(); events=conn.execute("SELECT COUNT(*) c FROM events WHERE region=?",(code,)).fetchone(); sales_cny=sum(to_cny_minor(row["total"], row["currency"]) for row in rows if row["status"] != "REFUNDED"); regions.append({"region":code,"name":info["name"],"orders":len(rows),"sales":sales_cny,"views":events["c"],"conversion":round(len(rows)/events["c"]*100,1) if events["c"] else 0})
     conn.close(); return {"data":{"regions":regions,"funnel":[{"name":"浏览","value":sum(r["views"] for r in regions)},{"name":"下单","value":sum(r["orders"] for r in regions)}]}}
 
 @app.get("/api/v1/merchant/agent-runs")
@@ -786,7 +823,40 @@ def merchant_agent_runs(request: Request, limit: int = Query(default=10, ge=1, l
 @app.get("/api/v1/merchant/returns")
 def merchant_returns(request: Request):
     require_user(request, ("merchant",))
-    conn=db(); rows=conn.execute("SELECT * FROM returns ORDER BY created_at DESC").fetchall(); conn.close(); return {"data":[dict(row) for row in rows]}
+    conn = db()
+    try:
+        return {"data": returns_service.list_returns(conn)}
+    finally:
+        conn.close()
+
+
+@app.patch("/api/v1/merchant/returns/{return_id}/review")
+def review_return(request: Request, return_id: str, payload: ReviewIn):
+    user = require_user(request, ("merchant",))
+    conn = db()
+    try:
+        returns_service.review(conn, user["id"], return_id, payload, now())
+        conn.commit()
+        return {"data": next(item for item in returns_service.list_returns(conn) if item["id"] == return_id)}
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        conn.close()
+
+
+@app.post("/api/v1/merchant/returns/{return_id}/refund")
+def refund_return(request: Request, return_id: str, payload: RefundIn):
+    user = require_user(request, ("merchant",))
+    conn = db()
+    try:
+        returns_service.refund(conn, user["id"], return_id, payload, now())
+        conn.commit()
+        return {"data": next(item for item in returns_service.list_returns(conn) if item["id"] == return_id)}
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        conn.close()
+
 
 if __name__ == "__main__":
     import uvicorn
