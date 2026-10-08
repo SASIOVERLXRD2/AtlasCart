@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
+import hmac
 import os
+import secrets
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -10,10 +14,13 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
+
+from backend.catalog import ProductCreate, ProductUpdate, create as create_catalog_product, migrate as migrate_catalog, set_status as set_catalog_status, update as update_catalog_product
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("ATLASCART_DB", str(ROOT / "data" / "shop.db")))
+BUILD_ID = "2026-10-08-cart-selection-v2"
 
 app = FastAPI(title="CrossBorder Agent Commerce API", version="1.0.0")
 app.add_middleware(
@@ -54,6 +61,10 @@ class ListingIn(BaseModel):
     category: str = "旅行装备"
     stock: int = Field(ge=0, le=100000)
 
+class ProductStatusIn(BaseModel):
+    expected_version: StrictInt = Field(gt=0)
+    status: str
+
 class AgentIn(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     region: str = "CN"
@@ -70,9 +81,46 @@ class ReturnIn(BaseModel):
     email: str = Field(min_length=3, max_length=120)
     reason: str = Field(min_length=2, max_length=300)
 
+class AuthRegisterIn(BaseModel):
+    email: str = Field(min_length=5, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+    display_name: str = Field(min_length=1, max_length=80)
+
+class AuthLoginIn(BaseModel):
+    email: str = Field(min_length=5, max_length=120)
+    password: str = Field(min_length=1, max_length=128)
+
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+PASSWORD_ITERATIONS = 240_000
+SESSION_DAYS = 7
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ITERATIONS)
+    return f"pbkdf2_sha256${PASSWORD_ITERATIONS}${base64.urlsafe_b64encode(salt).decode()}${base64.urlsafe_b64encode(digest).decode()}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        algorithm, iterations, salt_text, digest_text = encoded.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_text.encode())
+        expected = base64.urlsafe_b64decode(digest_text.encode())
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, int(iterations))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def valid_email(email: str) -> bool:
+    local, separator, domain = email.strip().partition("@")
+    return bool(separator and local and domain and "." in domain and " " not in email)
 
 
 def db() -> sqlite3.Connection:
@@ -102,6 +150,7 @@ def init_db() -> None:
         );
         CREATE TABLE IF NOT EXISTS orders (
           id TEXT PRIMARY KEY,
+          user_id TEXT,
           customer_name TEXT NOT NULL,
           email TEXT NOT NULL,
           address TEXT NOT NULL,
@@ -121,7 +170,39 @@ def init_db() -> None:
           event_type TEXT NOT NULL,
           product_id INTEGER,
           region TEXT,
+          user_id TEXT,
           created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'consumer',
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+          token TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS carts (
+          user_id TEXT PRIMARY KEY,
+          region TEXT NOT NULL DEFAULT 'CN',
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS cart_items (
+          user_id TEXT NOT NULL,
+          product_id INTEGER NOT NULL,
+          quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 20),
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY(user_id, product_id),
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS listing_drafts (
           id TEXT PRIMARY KEY,
@@ -163,6 +244,20 @@ def init_db() -> None:
         );
         """
     )
+    migrate_catalog(conn)
+    order_columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    if "user_id" not in order_columns:
+        conn.execute("ALTER TABLE orders ADD COLUMN user_id TEXT")
+    event_columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+    if "user_id" not in event_columns:
+        conn.execute("ALTER TABLE events ADD COLUMN user_id TEXT")
+    demo_users = [
+        ("USR-DEMO", "demo@example.com", "演示用户", "consumer", "demo1234"),
+        ("USR-MERCHANT", "merchant@example.com", "演示商家", "merchant", "merchant1234"),
+    ]
+    for user_id, email, display_name, role, password in demo_users:
+        conn.execute("INSERT OR IGNORE INTO users(id,email,password_hash,display_name,role,active,created_at) VALUES(?,?,?,?,?,?,?)", (user_id, email, hash_password(password), display_name, role, 1, now()))
+    conn.execute("UPDATE orders SET user_id=(SELECT id FROM users WHERE users.email=orders.email) WHERE user_id IS NULL")
     if conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"] == 0:
         products = [
             ("轻量防水旅行背包", "旅行装备", "适合城市短途与周末旅行，防泼水面料，15L 可扩展容量。", 26900, 86, 4.8, ["防水", "轻量", "短途"], {"en": "Lightweight Waterproof Travel Backpack", "ja": "軽量防水トラベルバックパック"}),
@@ -173,7 +268,7 @@ def init_db() -> None:
             ("旅行便携咖啡滤杯", "户外生活", "耐热玻璃与可折叠支架组合，随时冲煮一杯好咖啡。", 15900, 73, 4.4, ["咖啡", "便携", "耐热"], {"en": "Portable Travel Coffee Dripper", "ja": "携帯コーヒードリッパー"}),
         ]
         for p in products:
-            conn.execute("INSERT INTO products(title,category,description,price_cny,stock,rating,tags,translations,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (*p[:6], json.dumps(p[6], ensure_ascii=False), json.dumps(p[7], ensure_ascii=False), now(), now()))
+            conn.execute("INSERT INTO products(title,category,description,price_cny,stock,rating,tags,translations,status,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (*p[:6], json.dumps(p[6], ensure_ascii=False), json.dumps(p[7], ensure_ascii=False), "ACTIVE", 1, now(), now()))
     conn.commit(); conn.close()
 
 
@@ -182,7 +277,7 @@ def product_dict(row: sqlite3.Row, region: str = "CN", lang: str = "zh") -> dict
     translations = json.loads(row["translations"])
     title = translations.get(lang, row["title"]) if lang != "zh" else row["title"]
     converted = convert_cny_minor(row["price_cny"], r["currency"])
-    return {"id": row["id"], "title": title, "title_zh": row["title"], "category": row["category"], "description": row["description"], "price_cny": row["price_cny"], "price": converted, "currency": r["currency"], "symbol": r["symbol"], "stock": row["stock"], "rating": row["rating"], "tags": json.loads(row["tags"]), "translations": translations}
+    return {"id": row["id"], "title": title, "title_zh": row["title"], "category": row["category"], "description": row["description"], "price_cny": row["price_cny"], "price": converted, "currency": r["currency"], "symbol": r["symbol"], "stock": row["stock"], "low_stock": row["stock"] <= 10, "rating": row["rating"], "tags": json.loads(row["tags"]), "translations": translations, "status": row["status"], "version": row["version"], "updated_at": row["updated_at"]}
 
 
 def region_payload(code: str) -> dict[str, Any]:
@@ -202,10 +297,13 @@ def to_cny_minor(amount: int, currency: str) -> int:
 
 def calculate(items: list[CartItemIn], region: str) -> dict[str, Any]:
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
+    if not items: raise HTTPException(422, "购物车不能为空")
+    if len({item.product_id for item in items}) != len(items):
+        raise HTTPException(422, "同一商品请合并数量后再提交")
     conn = db(); details=[]; subtotal=0
     try:
         for item in items:
-            row = conn.execute("SELECT * FROM products WHERE id=?", (item.product_id,)).fetchone()
+            row = conn.execute("SELECT * FROM products WHERE id=? AND status='ACTIVE'", (item.product_id,)).fetchone()
             if not row: raise HTTPException(404, f"商品 {item.product_id} 不存在")
             if item.quantity > row["stock"]: raise HTTPException(409, f"{row['title']} 库存不足")
             unit = convert_cny_minor(row["price_cny"], REGIONS[region]["currency"]); line = unit * item.quantity; subtotal += line
@@ -213,6 +311,69 @@ def calculate(items: list[CartItemIn], region: str) -> dict[str, Any]:
         shipping = 0 if subtotal >= (50000 if region == "CN" else 12000 if region == "US" else 18000) else REGIONS[region]["shipping"]
         tax = round(subtotal * (0.06 if region == "US" else 0.1 if region == "JP" else 0.03))
         return {"items": details, "region": region_payload(region), "subtotal": subtotal, "shipping": shipping, "tax": tax, "total": subtotal + shipping + tax}
+    finally:
+        conn.close()
+
+
+def cart_payload(conn: sqlite3.Connection, user_id: str, region: str | None = None) -> dict[str, Any]:
+    """Read a user's current cart and remove rows for unpublished products."""
+    cart = conn.execute("SELECT region, updated_at FROM carts WHERE user_id=?", (user_id,)).fetchone()
+    selected_region = region or (cart["region"] if cart else "CN")
+    if selected_region not in REGIONS:
+        raise HTTPException(400, "不支持的目的地")
+    rows = conn.execute(
+        """SELECT ci.product_id, ci.quantity, p.*
+           FROM cart_items ci JOIN products p ON p.id=ci.product_id
+           WHERE ci.user_id=? AND p.status='ACTIVE' ORDER BY ci.updated_at, ci.product_id""",
+        (user_id,),
+    ).fetchall()
+    conn.execute(
+        "DELETE FROM cart_items WHERE user_id=? AND product_id NOT IN (SELECT id FROM products WHERE status='ACTIVE')",
+        (user_id,),
+    )
+    details = [{"product": product_dict(row, selected_region, REGIONS[selected_region]["lang"]), "quantity": row["quantity"]} for row in rows]
+    return {"items": details, "region": region_payload(selected_region), "updated_at": cart["updated_at"] if cart else None}
+
+
+def save_cart(user_id: str, payload: CartIn) -> dict[str, Any]:
+    if payload.region not in REGIONS:
+        raise HTTPException(400, "不支持的目的地")
+    if len({item.product_id for item in payload.items}) != len(payload.items):
+        raise HTTPException(422, "同一商品请合并数量后再提交")
+    timestamp = now()
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for item in payload.items:
+            available = conn.execute("SELECT id FROM products WHERE id=? AND status='ACTIVE'", (item.product_id,)).fetchone()
+            if not available:
+                raise HTTPException(409, f"商品 {item.product_id} 已下架或不存在")
+        conn.execute(
+            "INSERT INTO carts(user_id,region,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET region=excluded.region,updated_at=excluded.updated_at",
+            (user_id, payload.region, timestamp),
+        )
+        conn.execute("DELETE FROM cart_items WHERE user_id=?", (user_id,))
+        conn.executemany("INSERT INTO cart_items(user_id,product_id,quantity,updated_at) VALUES(?,?,?,?)", [(user_id, item.product_id, item.quantity, timestamp) for item in payload.items])
+        result = cart_payload(conn, user_id)
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clear_cart(user_id: str) -> None:
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM cart_items WHERE user_id=?", (user_id,))
+        conn.execute("DELETE FROM carts WHERE user_id=?", (user_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -228,7 +389,7 @@ def log_agent_run(agent_type: str, input_text: str, output_text: str, trace: lis
 def recommendation_items(region: str = "CN", lang: str = "zh", limit: int = 6) -> list[dict[str, Any]]:
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     conn = db()
-    rows = conn.execute("SELECT * FROM products WHERE stock > 0").fetchall()
+    rows = conn.execute("SELECT * FROM products WHERE stock > 0 AND status='ACTIVE'").fetchall()
     signal = {row["product_id"]: row["score"] for row in conn.execute("SELECT product_id, SUM(CASE event_type WHEN 'purchase' THEN 6 WHEN 'cart_add' THEN 4 WHEN 'favorite' THEN 3 WHEN 'view' THEN 1 ELSE 0 END) score FROM events WHERE region=? AND product_id IS NOT NULL GROUP BY product_id", (region,)).fetchall()}
     conn.close()
     ranked = []
@@ -245,8 +406,80 @@ def recommendation_items(region: str = "CN", lang: str = "zh", limit: int = 6) -
 @app.on_event("startup")
 def startup() -> None: init_db()
 
+
+def user_payload(row: sqlite3.Row) -> dict[str, Any]:
+    return {"id": row["id"], "email": row["email"], "display_name": row["display_name"], "role": row["role"]}
+
+
+def issue_session(conn: sqlite3.Connection, user_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    created = datetime.now(timezone.utc)
+    expires = (created + timedelta(days=SESSION_DAYS)).isoformat(timespec="seconds")
+    conn.execute("INSERT INTO sessions(token,user_id,created_at,expires_at) VALUES(?,?,?,?)", (token, user_id, created.isoformat(timespec="seconds"), expires))
+    conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (created.isoformat(timespec="seconds"),))
+    return token
+
+
+def require_user(request: Request, roles: tuple[str, ...] = ()) -> sqlite3.Row:
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    if not token:
+        raise HTTPException(401, "请先登录", headers={"WWW-Authenticate": "Bearer"})
+    conn = db()
+    row = conn.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>? AND u.active=1", (token, now())).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(401, "登录已失效，请重新登录", headers={"WWW-Authenticate": "Bearer"})
+    if roles and row["role"] not in roles:
+        raise HTTPException(403, "当前账号没有执行此操作的权限")
+    return row
+
+
+@app.post("/api/v1/auth/register")
+def register(payload: AuthRegisterIn):
+    email = payload.email.strip().lower()
+    if not valid_email(email):
+        raise HTTPException(422, "请输入有效邮箱")
+    conn = db()
+    try:
+        user_id = "USR-" + uuid.uuid4().hex[:10].upper()
+        conn.execute("INSERT INTO users(id,email,password_hash,display_name,role,active,created_at) VALUES(?,?,?,?,?,?,?)", (user_id, email, hash_password(payload.password), payload.display_name.strip(), "consumer", 1, now()))
+        token = issue_session(conn, user_id)
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        return {"data": {"token": token, "user": user_payload(row)}}
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(409, "该邮箱已注册")
+    finally:
+        conn.close()
+
+
+@app.post("/api/v1/auth/login")
+def login(payload: AuthLoginIn):
+    conn = db(); row = conn.execute("SELECT * FROM users WHERE email=? AND active=1", (payload.email.strip().lower(),)).fetchone()
+    if not row or not verify_password(payload.password, row["password_hash"]):
+        conn.close()
+        raise HTTPException(401, "邮箱或密码错误")
+    token = issue_session(conn, row["id"]); conn.commit(); conn.close()
+    return {"data": {"token": token, "user": user_payload(row)}}
+
+
+@app.get("/api/v1/auth/me")
+def me(request: Request):
+    return {"data": user_payload(require_user(request))}
+
+
+@app.post("/api/v1/auth/logout")
+def logout(request: Request):
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    if token:
+        conn = db(); conn.execute("DELETE FROM sessions WHERE token=?", (token,)); conn.commit(); conn.close()
+    return {"data": {"logged_out": True}}
+
 @app.get("/api/v1/health")
-def health(): return {"status": "ok", "service": "commerce-api", "version": app.version}
+def health(): return {"status": "ok", "service": "commerce-api", "version": app.version, "build": BUILD_ID}
 
 @app.get("/api/v1/regions")
 def regions(): return {"data": [region_payload(k) for k in REGIONS]}
@@ -254,7 +487,7 @@ def regions(): return {"data": [region_payload(k) for k in REGIONS]}
 @app.get("/api/v1/store/products")
 def list_products(region: str = "CN", lang: str = "zh", q: str = "", category: str = "", sort: str = "featured"):
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
-    conn=db(); rows=conn.execute("SELECT * FROM products ORDER BY id DESC").fetchall(); conn.close()
+    conn=db(); rows=conn.execute("SELECT * FROM products WHERE status='ACTIVE' ORDER BY id DESC").fetchall(); conn.close()
     q=q.strip().lower(); items=[product_dict(x,region,lang) for x in rows if (not q or q in x["title"].lower() or q in x["description"].lower() or any(q in t.lower() for t in json.loads(x["tags"]))) and (not category or x["category"]==category)]
     if sort == "price_asc": items.sort(key=lambda x:x["price"])
     elif sort == "rating": items.sort(key=lambda x:-x["rating"])
@@ -262,7 +495,7 @@ def list_products(region: str = "CN", lang: str = "zh", q: str = "", category: s
 
 @app.get("/api/v1/store/products/{product_id}")
 def get_product(product_id: int, region: str = "CN", lang: str = "zh"):
-    conn=db(); row=conn.execute("SELECT * FROM products WHERE id=?",(product_id,)).fetchone(); conn.close()
+    conn=db(); row=conn.execute("SELECT * FROM products WHERE id=? AND status='ACTIVE'",(product_id,)).fetchone(); conn.close()
     if not row: raise HTTPException(404,"商品不存在")
     return {"data": product_dict(row,region,lang)}
 
@@ -277,20 +510,50 @@ def recommendations(region: str = "CN", lang: str = "zh", limit: int = Query(def
 @app.post("/api/v1/store/cart/preview")
 def cart_preview(payload: CartIn): return {"data": calculate(payload.items, payload.region)}
 
+@app.get("/api/v1/store/cart")
+def get_cart(request: Request):
+    user = require_user(request, ("consumer",))
+    conn = db()
+    try:
+        result = cart_payload(conn, user["id"])
+        conn.commit()
+        return {"data": result}
+    finally:
+        conn.close()
+
+@app.put("/api/v1/store/cart")
+def put_cart(request: Request, payload: CartIn):
+    user = require_user(request, ("consumer",))
+    return {"data": save_cart(user["id"], payload)}
+
+@app.delete("/api/v1/store/cart")
+def delete_cart(request: Request):
+    user = require_user(request, ("consumer",))
+    clear_cart(user["id"])
+    return {"data": {"cleared": True}}
+
 @app.post("/api/v1/store/orders")
-def create_order(payload: OrderIn):
+def create_order(request: Request, payload: OrderIn):
+    user = require_user(request, ("consumer",))
+    if payload.email.strip().lower() != user["email"]:
+        raise HTTPException(403, "订单邮箱必须与当前登录账号一致")
     quote=calculate(payload.items,payload.region); oid="CB-"+datetime.now().strftime("%m%d")+"-"+uuid.uuid4().hex[:6].upper(); created=now()
     conn=db()
     try:
         conn.execute("BEGIN")
         for item in payload.items:
-            changed = conn.execute("UPDATE products SET stock=stock-?, updated_at=? WHERE id=? AND stock>=?",(item.quantity,created,item.product_id,item.quantity)).rowcount
+            changed = conn.execute("UPDATE products SET stock=stock-?, version=version+1, updated_at=? WHERE id=? AND status='ACTIVE' AND stock>=?",(item.quantity,created,item.product_id,item.quantity)).rowcount
             if changed != 1:
                 raise HTTPException(409, "库存已发生变化，请重新确认购物车")
         currency=quote["region"]["currency"]
-        conn.execute("INSERT INTO orders(id,customer_name,email,address,region,currency,subtotal,shipping,tax,total,status,items,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(oid,payload.customer_name,payload.email,payload.address,payload.region,currency,quote["subtotal"],quote["shipping"],quote["tax"],quote["total"],"PAID",json.dumps(quote["items"],ensure_ascii=False),created,created))
+        conn.execute("INSERT INTO orders(id,user_id,customer_name,email,address,region,currency,subtotal,shipping,tax,total,status,items,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(oid,user["id"],payload.customer_name,payload.email,payload.address,payload.region,currency,quote["subtotal"],quote["shipping"],quote["tax"],quote["total"],"PAID",json.dumps(quote["items"],ensure_ascii=False),created,created))
         for item in payload.items: conn.execute("INSERT INTO events(event_type,product_id,region,created_at) VALUES('purchase',?,?,?)",(item.product_id,payload.region,created))
         conn.execute("INSERT INTO shipment_events(order_id,status,title,detail,created_at) VALUES(?,?,?,?,?)",(oid,"PAID","订单已付款","模拟支付已完成，商家将准备发货。",created))
+        ordered_product_ids = tuple({item.product_id for item in payload.items})
+        placeholders = ",".join("?" for _ in ordered_product_ids)
+        conn.execute(f"DELETE FROM cart_items WHERE user_id=? AND product_id IN ({placeholders})", (user["id"], *ordered_product_ids))
+        if not conn.execute("SELECT 1 FROM cart_items WHERE user_id=? LIMIT 1", (user["id"],)).fetchone():
+            conn.execute("DELETE FROM carts WHERE user_id=?", (user["id"],))
         conn.commit()
     except Exception:
         conn.rollback(); raise
@@ -298,24 +561,30 @@ def create_order(payload: OrderIn):
     return {"data": {"id":oid,"status":"PAID","total":quote["total"],"currency":currency,"region":quote["region"],"items":quote["items"],"created_at":created}}
 
 @app.get("/api/v1/store/orders")
-def list_orders(email: str = "demo@example.com"):
-    conn=db(); rows=conn.execute("SELECT * FROM orders WHERE email=? ORDER BY created_at DESC",(email,)).fetchall(); conn.close()
+def list_orders(request: Request, email: Optional[str] = None):
+    user = require_user(request, ("consumer",)); conn=db(); rows=conn.execute("SELECT * FROM orders WHERE user_id=? ORDER BY created_at DESC",(user["id"],)).fetchall(); conn.close()
     return {"data":[{**dict(r),"items":json.loads(r["items"])} for r in rows]}
 
 @app.get("/api/v1/store/orders/{order_id}/timeline")
-def order_timeline(order_id: str, email: str):
-    conn=db(); order=conn.execute("SELECT id FROM orders WHERE id=? AND email=?",(order_id,email)).fetchone()
+def order_timeline(request: Request, order_id: str, email: Optional[str] = None):
+    user = require_user(request, ("consumer",)); conn=db(); order=conn.execute("SELECT id FROM orders WHERE id=? AND user_id=?",(order_id,user["id"])).fetchone()
     if not order: conn.close(); raise HTTPException(404,"订单不存在")
     rows=conn.execute("SELECT status,title,detail,created_at FROM shipment_events WHERE order_id=? ORDER BY created_at",(order_id,)).fetchall(); conn.close()
     return {"data":[dict(row) for row in rows]}
 
 @app.post("/api/v1/store/events")
-def event(payload: dict[str, Any]):
+def event(request: Request, payload: dict[str, Any]):
     event_type=payload.get("event_type","view")
     if event_type not in {"view","cart_add","favorite","purchase","search"}: raise HTTPException(400,"不支持的行为类型")
     region=payload.get("region","CN")
     if region not in REGIONS: raise HTTPException(400,"不支持的目的地")
-    conn=db(); conn.execute("INSERT INTO events(event_type,product_id,region,created_at) VALUES(?,?,?,?)",(event_type,payload.get("product_id"),region,now())); conn.commit(); conn.close(); return {"data":{"accepted":True}}
+    user_id = None
+    try:
+        user_id = require_user(request)["id"]
+    except HTTPException as error:
+        if error.status_code != 401:
+            raise
+    conn=db(); conn.execute("INSERT INTO events(event_type,product_id,region,user_id,created_at) VALUES(?,?,?,?,?)",(event_type,payload.get("product_id"),region,user_id,now())); conn.commit(); conn.close(); return {"data":{"accepted":True}}
 
 @app.post("/api/v1/store/agent/chat")
 def agent_chat(payload: AgentIn):
@@ -328,11 +597,14 @@ def agent_chat(payload: AgentIn):
     return {"data":{"message":message,"intent":{"query":q,"region":region,"language":lang},"products":result["data"][:3],"trace":trace,"run_id":run_id,"confidence":0.9 if result["data"] else 0.65}}
 
 @app.post("/api/v1/store/agent/support")
-def support_chat(payload: SupportIn):
+def support_chat(request: Request, payload: SupportIn):
+    user = require_user(request, ("consumer",));
+    if payload.email.strip().lower() != user["email"]:
+        raise HTTPException(403, "客服查询必须使用当前登录账号")
     text=payload.message.lower(); trace=["识别售后意图"]
     conn=db(); order=None
     if payload.order_id:
-        order=conn.execute("SELECT * FROM orders WHERE id=? AND email=?",(payload.order_id,payload.email)).fetchone()
+        order=conn.execute("SELECT * FROM orders WHERE id=? AND user_id=?",(payload.order_id,user["id"])).fetchone()
     if order and any(k in text for k in ["物流","包裹","发货","track","delivery"]):
         status_map={"PAID":"已付款，商家正在准备发货","SHIPPED":"已发货，包裹正在运输中","COMPLETED":"已完成，包裹应已送达"}
         answer=f"订单 {order['id']} 当前状态：{status_map.get(order['status'], order['status'])}。我已引用订单实时状态。"
@@ -350,44 +622,147 @@ def support_chat(payload: SupportIn):
     return {"data":{"message":answer,"trace":trace,"run_id":run_id,"confidence":confidence,"escalate":escalate,"sources":["订单实时状态" if order else "平台退换货政策"]}}
 
 @app.post("/api/v1/store/orders/{order_id}/returns")
-def request_return(order_id: str, payload: ReturnIn):
-    conn=db(); order=conn.execute("SELECT * FROM orders WHERE id=? AND email=?",(order_id,payload.email)).fetchone()
+def request_return(request: Request, order_id: str, payload: ReturnIn):
+    user = require_user(request, ("consumer",)); conn=db(); order=conn.execute("SELECT * FROM orders WHERE id=? AND user_id=?",(order_id,user["id"])).fetchone()
     if not order: conn.close(); raise HTTPException(404,"订单不存在")
     if order["status"] not in {"PAID","SHIPPED","COMPLETED"}: conn.close(); raise HTTPException(409,"当前订单状态不支持退货")
     existing=conn.execute("SELECT id FROM returns WHERE order_id=? AND status='REQUESTED'",(order_id,)).fetchone()
     if existing: conn.close(); raise HTTPException(409,"该订单已有待处理退货申请")
     return_id="RET-"+uuid.uuid4().hex[:8].upper(); created=now()
-    conn.execute("INSERT INTO returns VALUES(?,?,?,?,?,?,?)",(return_id,order_id,payload.email,payload.reason,"REQUESTED",created,created)); conn.commit(); conn.close()
+    conn.execute("INSERT INTO returns VALUES(?,?,?,?,?,?,?)",(return_id,order_id,user["email"],payload.reason,"REQUESTED",created,created)); conn.commit(); conn.close()
     return {"data":{"id":return_id,"order_id":order_id,"status":"REQUESTED","message":"退货申请已提交，商家将在 1 个工作日内审核。"}}
 
 @app.get("/api/v1/merchant/dashboard")
-def merchant_dashboard():
-    conn=db(); products=conn.execute("SELECT COUNT(*) c, SUM(stock) stock FROM products").fetchone(); orders=conn.execute("SELECT * FROM orders").fetchall(); pending=conn.execute("SELECT COUNT(*) c FROM orders WHERE status IN ('PAID','SHIPPED')").fetchone(); conn.close()
+def merchant_dashboard(request: Request):
+    require_user(request, ("merchant",))
+    conn=db(); products=conn.execute("SELECT COUNT(*) c, COALESCE(SUM(stock),0) stock FROM products WHERE status!='DELETED'").fetchone(); orders=conn.execute("SELECT * FROM orders").fetchall(); pending=conn.execute("SELECT COUNT(*) c FROM orders WHERE status IN ('PAID','SHIPPED')").fetchone(); conn.close()
     sales_by_currency={code: 0 for code in CURRENCY_MINOR_UNITS}
     for order in orders: sales_by_currency[order["currency"]] += order["total"]
     sales_cny=sum(to_cny_minor(order["total"], order["currency"]) for order in orders)
     return {"data":{"products":products["c"],"stock":products["stock"],"orders":len(orders),"sales":sales_cny,"sales_by_currency":sales_by_currency,"pending":pending["c"],"currency":"CNY"}}
 
 @app.get("/api/v1/merchant/products")
-def merchant_products(): return list_products("CN","zh")
+def merchant_products(request: Request, status: str = "", q: str = "", category: str = ""):
+    require_user(request, ("merchant",))
+    if status and status not in {"ACTIVE", "DRAFT", "DELETED"}:
+        raise HTTPException(400, "不支持的商品状态")
+    conn = db()
+    clauses, args = [], []
+    if status:
+        clauses.append("status=?"); args.append(status)
+    else:
+        clauses.append("status!='DELETED'")
+    if category:
+        clauses.append("category=?"); args.append(category)
+    if q.strip():
+        clauses.append("(lower(title) LIKE ? OR lower(description) LIKE ?)")
+        term = f"%{q.strip().lower()}%"; args.extend([term, term])
+    rows = conn.execute(f"SELECT * FROM products WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC, id DESC", args).fetchall()
+    counts = {row["status"]: row["count"] for row in conn.execute("SELECT status, COUNT(*) count FROM products GROUP BY status").fetchall()}
+    conn.close()
+    return {"data": [product_dict(row) for row in rows], "meta": {"total": len(rows), "counts": {key: counts.get(key, 0) for key in ("ACTIVE", "DRAFT", "DELETED")}}}
+
+
+@app.post("/api/v1/merchant/products")
+def create_merchant_product(request: Request, payload: ProductCreate):
+    require_user(request, ("merchant",))
+    conn = db()
+    try:
+        row = create_catalog_product(conn, payload, now())
+        conn.commit()
+        return {"data": product_dict(row)}
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        conn.close()
+
+
+@app.get("/api/v1/merchant/products/{product_id}")
+def merchant_product_detail(request: Request, product_id: int):
+    require_user(request, ("merchant",))
+    conn = db(); row = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone(); conn.close()
+    if not row: raise HTTPException(404, "商品不存在")
+    return {"data": product_dict(row)}
+
+
+@app.patch("/api/v1/merchant/products/{product_id}")
+def update_merchant_product(request: Request, product_id: int, payload: ProductUpdate):
+    require_user(request, ("merchant",))
+    conn = db()
+    try:
+        row = update_catalog_product(conn, product_id, payload, now())
+        conn.commit()
+        return {"data": product_dict(row)}
+    except KeyError as error:
+        conn.rollback(); raise HTTPException(404, str(error))
+    except RuntimeError as error:
+        conn.rollback(); raise HTTPException(409, str(error))
+    except ValueError as error:
+        conn.rollback(); raise HTTPException(409, str(error))
+    finally:
+        conn.close()
+
+
+@app.patch("/api/v1/merchant/products/{product_id}/status")
+def update_merchant_product_status(request: Request, product_id: int, payload: ProductStatusIn):
+    require_user(request, ("merchant",))
+    if payload.status not in {"ACTIVE", "DRAFT", "DELETED"}:
+        raise HTTPException(422, "状态只能是 ACTIVE、DRAFT 或 DELETED")
+    conn = db()
+    try:
+        row = set_catalog_status(conn, product_id, payload.expected_version, payload.status, now())
+        conn.commit()
+        return {"data": product_dict(row)}
+    except KeyError as error:
+        conn.rollback(); raise HTTPException(404, str(error))
+    except RuntimeError as error:
+        conn.rollback(); raise HTTPException(409, str(error))
+    except ValueError as error:
+        conn.rollback(); raise HTTPException(409, str(error))
+    finally:
+        conn.close()
+
+
+@app.post("/api/v1/merchant/products/{product_id}/restore")
+def restore_merchant_product(request: Request, product_id: int, payload: ProductStatusIn):
+    payload.status = "DRAFT"
+    return update_merchant_product_status(request, product_id, payload)
+
+
+@app.delete("/api/v1/merchant/products/{product_id}")
+def delete_merchant_product(request: Request, product_id: int, expected_version: int = Query(..., gt=0)):
+    return update_merchant_product_status(request, product_id, ProductStatusIn(expected_version=expected_version, status="DELETED"))
 
 @app.post("/api/v1/merchant/listing-drafts/generate")
-def generate_listing(payload: ListingIn):
+def generate_listing(request: Request, payload: ListingIn):
+    require_user(request, ("merchant",))
     did="DRAFT-"+uuid.uuid4().hex[:8].upper(); translations={"en":f"{payload.title} | Smart cross-border choice","ja":f"{payload.title} | 越境おすすめ"}; created=now(); conn=db(); conn.execute("INSERT INTO listing_drafts VALUES(?,?,?,?,?,?,?,?,?,?)",(did,payload.title,payload.description,json.dumps(translations,ensure_ascii=False),payload.price_cny,payload.category,payload.stock,"PENDING_REVIEW",created,created)); conn.commit(); conn.close(); return {"data":{"id":did,"title":payload.title,"description":payload.description,"translations":translations,"seo_keywords":[payload.category,"cross-border","travel"],"quality_checks":["规格字段已检查","敏感词检查通过","英日版本待审核"],"status":"PENDING_REVIEW"}}
 
 @app.post("/api/v1/merchant/listing-drafts/{draft_id}/approve")
-def approve_listing(draft_id: str):
+def approve_listing(request: Request, draft_id: str):
+    require_user(request, ("merchant",))
     conn=db(); row=conn.execute("SELECT * FROM listing_drafts WHERE id=?",(draft_id,)).fetchone()
     if not row: conn.close(); raise HTTPException(404,"草稿不存在")
     if row["status"] != "PENDING_REVIEW": conn.close(); raise HTTPException(409,"草稿已处理")
-    created=now(); conn.execute("INSERT INTO products(title,category,description,price_cny,stock,rating,tags,translations,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",(row["title"],row["category"],row["description"],row["price_cny"],row["stock"],4.5,json.dumps([row["category"]],ensure_ascii=False),row["translations"],created,created)); conn.execute("UPDATE listing_drafts SET status='APPROVED',updated_at=? WHERE id=?",(created,draft_id)); conn.commit(); conn.close(); return {"data":{"id":draft_id,"status":"APPROVED"}}
+    created=now()
+    try:
+        payload = ProductCreate(title=row["title"], description=row["description"], category=row["category"], price_cny=row["price_cny"], stock=row["stock"], tags=[row["category"]], translations=json.loads(row["translations"]), status="ACTIVE")
+        create_catalog_product(conn, payload, created)
+        conn.execute("UPDATE listing_drafts SET status='APPROVED',updated_at=? WHERE id=?",(created,draft_id)); conn.commit()
+    except ValueError as error:
+        conn.rollback(); conn.close(); raise HTTPException(422, str(error))
+    except Exception:
+        conn.rollback(); conn.close(); raise
+    conn.close(); return {"data":{"id":draft_id,"status":"APPROVED"}}
 
 @app.get("/api/v1/merchant/orders")
-def merchant_orders():
+def merchant_orders(request: Request):
+    require_user(request, ("merchant",))
     conn=db(); rows=conn.execute("SELECT * FROM orders ORDER BY created_at DESC").fetchall(); conn.close(); return {"data":[{**dict(r),"items":json.loads(r["items"])} for r in rows]}
 
 @app.patch("/api/v1/merchant/orders/{order_id}/status")
-def update_order_status(order_id: str, payload: StatusIn):
+def update_order_status(request: Request, order_id: str, payload: StatusIn):
+    require_user(request, ("merchant",))
     allowed={"PAID":"SHIPPED","SHIPPED":"COMPLETED","COMPLETED":"COMPLETED"}; conn=db(); row=conn.execute("SELECT status FROM orders WHERE id=?",(order_id,)).fetchone()
     if not row: conn.close(); raise HTTPException(404,"订单不存在")
     if allowed.get(row["status"]) != payload.status: conn.close(); raise HTTPException(409,f"订单不能从 {row['status']} 变更为 {payload.status}")
@@ -395,19 +770,22 @@ def update_order_status(order_id: str, payload: StatusIn):
     conn.execute("UPDATE orders SET status=?,updated_at=? WHERE id=?",(payload.status,updated,order_id)); conn.execute("INSERT INTO shipment_events(order_id,status,title,detail,created_at) VALUES(?,?,?,?,?)",(order_id,payload.status,*titles[payload.status],updated)); conn.commit(); conn.close(); return {"data":{"id":order_id,"status":payload.status}}
 
 @app.get("/api/v1/merchant/analytics/overview")
-def analytics():
+def analytics(request: Request):
+    require_user(request, ("merchant",))
     conn=db(); regions=[]
     for code, info in REGIONS.items():
         rows=conn.execute("SELECT total,currency FROM orders WHERE region=?",(code,)).fetchall(); events=conn.execute("SELECT COUNT(*) c FROM events WHERE region=?",(code,)).fetchone(); sales_cny=sum(to_cny_minor(row["total"], row["currency"]) for row in rows); regions.append({"region":code,"name":info["name"],"orders":len(rows),"sales":sales_cny,"views":events["c"],"conversion":round(len(rows)/events["c"]*100,1) if events["c"] else 0})
     conn.close(); return {"data":{"regions":regions,"funnel":[{"name":"浏览","value":sum(r["views"] for r in regions)},{"name":"下单","value":sum(r["orders"] for r in regions)}]}}
 
 @app.get("/api/v1/merchant/agent-runs")
-def merchant_agent_runs(limit: int = Query(default=10, ge=1, le=50)):
+def merchant_agent_runs(request: Request, limit: int = Query(default=10, ge=1, le=50)):
+    require_user(request, ("merchant",))
     conn=db(); rows=conn.execute("SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT ?",(limit,)).fetchall(); conn.close()
     return {"data":[{**dict(row),"trace":json.loads(row["trace"])} for row in rows]}
 
 @app.get("/api/v1/merchant/returns")
-def merchant_returns():
+def merchant_returns(request: Request):
+    require_user(request, ("merchant",))
     conn=db(); rows=conn.execute("SELECT * FROM returns ORDER BY created_at DESC").fetchall(); conn.close(); return {"data":[dict(row) for row in rows]}
 
 if __name__ == "__main__":

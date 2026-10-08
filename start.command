@@ -51,12 +51,56 @@ PY
 }
 
 backend_ready=false
+backend_build_current=false
 frontend_ready=false
+frontend_assets_current=false
 if backend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:8188/api/v1/health 2>/dev/null); then
-  if [[ "$backend_body" == *'"service":"commerce-api"'* ]]; then backend_ready=true; fi
+  if [[ "$backend_body" == *'"service":"commerce-api"'* ]]; then
+    backend_ready=true
+    if [[ "$backend_body" == *'"build":"2026-10-08-cart-selection-v2"'* ]]; then backend_build_current=true; fi
+  fi
 fi
 if frontend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:5166/ 2>/dev/null); then
   if [[ "$frontend_body" == *'AtlasCart'* ]]; then frontend_ready=true; fi
+fi
+if [[ "$frontend_ready" == true ]] && frontend_assets=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:5166/app.js 2>/dev/null); then
+  if [[ "$frontend_assets" == *'data-cart-inc'* && "$frontend_assets" == *'cart-select-all'* ]]; then
+    frontend_assets_current=true
+  fi
+fi
+
+# 已有的是本项目旧版前端时自动重启，避免复用旧进程继续提供旧资源。
+if [[ "$frontend_ready" == true && "$frontend_assets_current" != true ]]; then
+  existing_frontend_pid=$(lsof -t -iTCP:5166 -sTCP:LISTEN 2>/dev/null | head -n 1 || true)
+  existing_frontend_command=""
+  if [[ -n "$existing_frontend_pid" ]]; then
+    existing_frontend_command=$(ps -p "$existing_frontend_pid" -o command= 2>/dev/null || true)
+  fi
+  if [[ "$existing_frontend_command" == *"$PWD/frontend/serve.py"* ]]; then
+    kill "$existing_frontend_pid" 2>/dev/null || true
+    for ((wait_attempt=0; wait_attempt<20; wait_attempt++)); do
+      if ! port_open 5166; then break; fi
+      sleep 0.1
+    done
+    frontend_ready=false
+  fi
+fi
+
+# 已有的是本项目旧版后端时自动重启，避免沿用旧接口和旧数据库进程。
+if [[ "$backend_ready" == true && "$backend_build_current" != true ]]; then
+  existing_backend_pid=$(lsof -t -iTCP:8188 -sTCP:LISTEN 2>/dev/null | head -n 1 || true)
+  existing_backend_command=""
+  if [[ -n "$existing_backend_pid" ]]; then
+    existing_backend_command=$(ps -p "$existing_backend_pid" -o command= 2>/dev/null || true)
+  fi
+  if [[ "$existing_backend_command" == *"uvicorn backend.app:app"* ]]; then
+    kill "$existing_backend_pid" 2>/dev/null || true
+    for ((wait_attempt=0; wait_attempt<20; wait_attempt++)); do
+      if ! port_open 8188; then break; fi
+      sleep 0.1
+    done
+    backend_ready=false
+  fi
 fi
 
 if [[ "$backend_ready" != true ]] && port_open 8188; then
@@ -101,10 +145,11 @@ fi
 
 # 双击 .command 时直接打开默认浏览器；自动化测试可设置 ATLAS_SKIP_BROWSER=1。
 if [[ "${ATLAS_SKIP_BROWSER:-0}" != "1" ]]; then
+  browser_url="http://localhost:5166/?v=$(date +%s)"
   if command -v open >/dev/null 2>&1; then
-    open "http://localhost:5166" >/dev/null 2>&1 || echo "浏览器打开失败，请手动访问 http://localhost:5166" >&2
+    open "$browser_url" >/dev/null 2>&1 || echo "浏览器打开失败，请手动访问 http://localhost:5166" >&2
   elif command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "http://localhost:5166" >/dev/null 2>&1 || echo "浏览器打开失败，请手动访问 http://localhost:5166" >&2
+    xdg-open "$browser_url" >/dev/null 2>&1 || echo "浏览器打开失败，请手动访问 http://localhost:5166" >&2
   fi
 fi
 
