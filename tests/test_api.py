@@ -2,6 +2,9 @@ import sys
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backend.app as app_module
@@ -262,5 +265,96 @@ class CommerceApiTest(unittest.TestCase):
         finally:
             app_module.DB_PATH = previous
             migration_temp.cleanup()
+
+    def test_event_validation_and_real_analytics_denominators(self):
+        product_id = 1
+        for event_type in ('view', 'cart_add', 'favorite'):
+            self.assertEqual(self.client.post('/api/v1/store/events', json={
+                'event_type': event_type, 'product_id': product_id, 'region': 'CN'}).status_code, 200)
+        self.assertEqual(self.client.post('/api/v1/store/events', json={
+            'event_type': 'purchase', 'product_id': product_id}).status_code, 422)
+        self.assertEqual(self.client.post('/api/v1/store/events', json={
+            'event_type': 'view', 'product_id': 99999}).status_code, 404)
+        self.assertEqual(self.client.post('/api/v1/store/events', json={
+            'event_type': 'view', 'product_id': {'invalid': 1}}).status_code, 422)
+        self.assertEqual(self.client.post('/api/v1/store/events', headers={'Authorization': 'Bearer expired'},
+            json={'event_type': 'view', 'product_id': 1}).status_code, 401)
+        overview = self.client.get('/api/v1/merchant/analytics/overview', headers=self.merchant_headers).json()['data']
+        self.assertEqual(overview['regions'][0]['views'], 1)
+        stats = self.client.get('/api/v1/merchant/analytics/recommendations', headers=self.merchant_headers).json()['data']
+        self.assertEqual(stats['samples'], 3)
+        self.assertEqual(stats['cart_add_share'], 33.33)
+        self.assertEqual(stats['purchase_share'], 0)
+
+    def test_concurrent_last_stock_order_and_duplicate_draft_approval(self):
+        product = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers,
+            json={'title': '最后一件库存', 'description': '验证并发下单不会超卖的测试商品。',
+                  'price_cny': 10000, 'stock': 1, 'status': 'ACTIVE'}).json()['data']
+        payload = {'region': 'CN', 'items': [{'product_id': product['id'], 'quantity': 1}],
+                   'customer_name': '并发买家', 'address': '上海市浦东新区1号', 'email': 'demo@example.com'}
+        barrier = Barrier(2)
+        def buy():
+            barrier.wait()
+            return self.client.post('/api/v1/store/orders', json=payload).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: buy(), range(2)))
+        self.assertEqual(sorted(results), [200, 409])
+        self.assertEqual(self.client.get(f'/api/v1/store/products/{product["id"]}').json()['data']['stock'], 0)
+        draft = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
+            json={'title': '并发发布商品', 'description': '验证同一草稿只发布一次的测试商品。', 'price_cny': 10000, 'stock': 2}).json()['data']
+        barrier = Barrier(2)
+        def approve():
+            barrier.wait()
+            return self.client.post(f'/api/v1/merchant/listing-drafts/{draft["id"]}/approve', headers=self.merchant_headers).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: approve(), range(2)))
+        self.assertEqual(sorted(results), [200, 409])
+        self.assertEqual(len(self.client.get('/api/v1/store/products?q=并发发布商品').json()['data']), 1)
+
+    def test_quote_is_calculated_inside_order_transaction(self):
+        original = app_module.calculate
+        def verify_quote(items, region, conn=None):
+            self.assertIsNotNone(conn, '订单必须使用同一数据库连接报价和写入')
+            self.assertTrue(conn.in_transaction, '报价必须处于写事务内，不能使用旧价格快照')
+            return original(items, region, conn=conn)
+        with patch.object(app_module, 'calculate', side_effect=verify_quote):
+            created = self.client.post('/api/v1/store/orders', json={'region': 'CN',
+                'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': '事务买家',
+                'address': '上海市浦东新区1号', 'email': 'demo@example.com'})
+            self.assertEqual(created.status_code, 200)
+
+    def test_localized_search_stock_and_feedback_validation(self):
+        results = self.client.get('/api/v1/store/products?region=US&lang=en&q=backpack').json()['data']
+        self.assertEqual(len(results), 1)
+        self.assertEqual(self.client.get('/api/v1/store/products/1?region=INVALID').status_code, 400)
+        product = self.client.get('/api/v1/merchant/products/1', headers=self.merchant_headers).json()['data']
+        self.client.patch('/api/v1/merchant/products/1', headers=self.merchant_headers,
+            json={'expected_version': product['version'], 'stock': 0})
+        guide = self.client.post('/api/v1/store/agent/chat', json={'message': '背包'}).json()['data']
+        self.assertEqual(guide['products'], [])
+        self.assertEqual(self.client.post(f'/api/v1/store/agent-runs/{guide["run_id"]}/feedback',
+            json={'score': True, 'helpful': True}).status_code, 422)
+        self.assertEqual(self.client.post('/api/v1/auth/register', json={'email': 'space@example.com',
+            'password': 'password123', 'display_name': '   '}).status_code, 422)
+
+    def test_refund_failure_rolls_back_all_inventory_and_payment(self):
+        order = self.client.post('/api/v1/store/orders', json={'region': 'CN',
+            'items': [{'product_id': 1, 'quantity': 1}, {'product_id': 2, 'quantity': 1}],
+            'customer_name': '回滚测试', 'address': '上海市浦东新区1号', 'email': 'demo@example.com'}).json()['data']
+        ret = self.client.post(f'/api/v1/store/orders/{order["id"]}/returns',
+            json={'email': 'demo@example.com', 'reason': '商品不合适'}).json()['data']
+        self.client.patch(f'/api/v1/merchant/returns/{ret["id"]}/review', headers=self.merchant_headers,
+            json={'expected_version': 1, 'decision': 'APPROVED', 'note': '同意退货'})
+        conn = app_module.db()
+        before = conn.execute('SELECT stock FROM products WHERE id=1').fetchone()['stock']
+        conn.execute('UPDATE products SET stock=100000 WHERE id=2'); conn.commit(); conn.close()
+        response = self.client.post(f'/api/v1/merchant/returns/{ret["id"]}/refund', headers=self.merchant_headers,
+            json={'expected_version': 2, 'restock': True, 'note': '退款回补'})
+        self.assertEqual(response.status_code, 409)
+        conn = app_module.db()
+        self.assertEqual(conn.execute('SELECT stock FROM products WHERE id=1').fetchone()['stock'], before)
+        self.assertEqual(conn.execute('SELECT COUNT(*) n FROM refunds').fetchone()['n'], 0)
+        self.assertEqual(conn.execute('SELECT status FROM orders WHERE id=?', (order['id'],)).fetchone()['status'], 'PAID')
+        conn.close()
 
 if __name__ == '__main__': unittest.main(verbosity=2)

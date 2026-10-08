@@ -65,7 +65,7 @@ if frontend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.
   if [[ "$frontend_body" == *'AtlasCart'* ]]; then frontend_ready=true; fi
 fi
 if [[ "$frontend_ready" == true ]] && frontend_assets=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:5166/app.js 2>/dev/null); then
-  if [[ "$frontend_assets" == *'data-cart-inc'* && "$frontend_assets" == *'attachAgentFeedback'* && "$frontend_assets" == *'agent-metrics'* ]]; then
+  if [[ "$frontend_assets" == *"FRONTEND_BUILD = '2026-10-08-phase6-v1'"* ]]; then
     frontend_assets_current=true
   fi
 fi

@@ -1,0 +1,48 @@
+{
+  "generated_at": "2026-10-08T13:14:19.563389+00:00",
+  "build": "2026-10-08-phase6-v1",
+  "python": "3.12.14",
+  "platform": "macOS-26.6-arm64-arm-64bit",
+  "transport": "FastAPI TestClient, same process; excludes real network and browser rendering",
+  "dataset": {
+    "products": 506,
+    "events": 30000,
+    "orders": 1500,
+    "kind": "synthetic"
+  },
+  "warmup_per_endpoint": 5,
+  "measurements": [
+    {
+      "endpoint": "/store/recommendations?region=CN&limit=6",
+      "samples": 40,
+      "median_ms": 1.354,
+      "p95_ms": 1.509,
+      "min_ms": 1.245,
+      "max_ms": 1.534
+    },
+    {
+      "endpoint": "/merchant/dashboard",
+      "samples": 40,
+      "median_ms": 2.476,
+      "p95_ms": 2.617,
+      "min_ms": 2.388,
+      "max_ms": 2.643
+    },
+    {
+      "endpoint": "/merchant/analytics/overview",
+      "samples": 40,
+      "median_ms": 1.542,
+      "p95_ms": 1.66,
+      "min_ms": 1.486,
+      "max_ms": 6.696
+    },
+    {
+      "endpoint": "/merchant/analytics/recommendations",
+      "samples": 40,
+      "median_ms": 4.901,
+      "p95_ms": 5.298,
+      "min_ms": 4.714,
+      "max_ms": 5.495
+    }
+  ]
+}

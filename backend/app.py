@@ -8,13 +8,14 @@ import os
 import secrets
 import sqlite3
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, StrictBool, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator, model_validator
 
 from backend import returns as returns_service
 from backend.returns import ReviewIn, RefundIn
@@ -23,9 +24,14 @@ from backend.catalog import ProductCreate, ProductUpdate, create as create_catal
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("ATLASCART_DB", str(ROOT / "data" / "shop.db")))
-BUILD_ID = "2026-10-08-phase5-v1"
+BUILD_ID = "2026-10-08-phase6-v1"
 
-app = FastAPI(title="CrossBorder Agent Commerce API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app):
+    init_db()
+    yield
+
+app = FastAPI(title="CrossBorder Agent Commerce API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5166", "http://127.0.0.1:5166"],
@@ -42,11 +48,11 @@ RATES = {"CNY": 1, "USD": 0.14, "JPY": 21.8}
 CURRENCY_MINOR_UNITS = {"CNY": 100, "USD": 100, "JPY": 1}
 
 class CartItemIn(BaseModel):
-    product_id: int
-    quantity: int = Field(ge=1, le=20)
+    product_id: StrictInt = Field(gt=0)
+    quantity: StrictInt = Field(ge=1, le=20)
 
 class CartIn(BaseModel):
-    items: list[CartItemIn]
+    items: list[CartItemIn] = Field(max_length=100)
     region: str = "CN"
 
 class OrderIn(CartIn):
@@ -57,12 +63,8 @@ class OrderIn(CartIn):
 class StatusIn(BaseModel):
     status: str
 
-class ListingIn(BaseModel):
-    title: str = Field(min_length=2, max_length=120)
-    description: str = Field(min_length=10, max_length=2000)
-    price_cny: int = Field(gt=0)
-    category: str = "旅行装备"
-    stock: int = Field(ge=0, le=100000)
+class ListingIn(ProductCreate):
+    pass
 
 class ProductStatusIn(BaseModel):
     expected_version: StrictInt = Field(gt=0)
@@ -94,9 +96,25 @@ class AuthRegisterIn(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     display_name: str = Field(min_length=1, max_length=80)
 
+    @field_validator('display_name', mode='before')
+    @classmethod
+    def clean_display_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
 class AuthLoginIn(BaseModel):
     email: str = Field(min_length=5, max_length=120)
     password: str = Field(min_length=1, max_length=128)
+
+class EventIn(BaseModel):
+    event_type: Literal['view', 'cart_add', 'favorite', 'search'] = 'view'
+    product_id: StrictInt | None = Field(default=None, gt=0)
+    region: str = 'CN'
+
+    @model_validator(mode='after')
+    def require_product(self):
+        if self.event_type != 'search' and self.product_id is None:
+            raise ValueError('商品行为必须指定 product_id')
+        return self
 
 
 def now() -> str:
@@ -132,8 +150,8 @@ def valid_email(email: str) -> bool:
 
 
 def db() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -275,12 +293,23 @@ def init_db() -> None:
     event_columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
     if "user_id" not in event_columns:
         conn.execute("ALTER TABLE events ADD COLUMN user_id TEXT")
+    conn.executescript('''
+        CREATE INDEX IF NOT EXISTS idx_events_user_region_product ON events(user_id,region,product_id,event_type);
+        CREATE INDEX IF NOT EXISTS idx_events_region_type ON events(region,event_type);
+        CREATE INDEX IF NOT EXISTS idx_orders_user_created ON orders(user_id,created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_orders_region ON orders(region);
+        CREATE INDEX IF NOT EXISTS idx_returns_order_status ON returns(order_id,status,created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_shipment_order_id ON shipment_events(order_id,id);
+        CREATE INDEX IF NOT EXISTS idx_agents_created ON agent_runs(created_at DESC,id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
+    ''')
     demo_users = [
         ("USR-DEMO", "demo@example.com", "演示用户", "consumer", "demo1234"),
         ("USR-MERCHANT", "merchant@example.com", "演示商家", "merchant", "merchant1234"),
     ]
     for user_id, email, display_name, role, password in demo_users:
-        conn.execute("INSERT OR IGNORE INTO users(id,email,password_hash,display_name,role,active,created_at) VALUES(?,?,?,?,?,?,?)", (user_id, email, hash_password(password), display_name, role, 1, now()))
+        if not conn.execute('SELECT 1 FROM users WHERE email=?', (email,)).fetchone():
+            conn.execute("INSERT OR IGNORE INTO users(id,email,password_hash,display_name,role,active,created_at) VALUES(?,?,?,?,?,?,?)", (user_id, email, hash_password(password), display_name, role, 1, now()))
     conn.execute("UPDATE orders SET user_id=(SELECT id FROM users WHERE users.email=orders.email) WHERE user_id IS NULL")
     if conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"] == 0:
         products = [
@@ -297,6 +326,7 @@ def init_db() -> None:
 
 
 def product_dict(row: sqlite3.Row, region: str = "CN", lang: str = "zh") -> dict[str, Any]:
+    if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     r = REGIONS.get(region, REGIONS["CN"])
     translations = json.loads(row["translations"])
     title = translations.get(lang, row["title"]) if lang != "zh" else row["title"]
@@ -319,12 +349,13 @@ def to_cny_minor(amount: int, currency: str) -> int:
     return round(amount / CURRENCY_MINOR_UNITS[currency] / RATES[currency] * 100)
 
 
-def calculate(items: list[CartItemIn], region: str) -> dict[str, Any]:
+def calculate(items: list[CartItemIn], region: str, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     if not items: raise HTTPException(422, "购物车不能为空")
     if len({item.product_id for item in items}) != len(items):
         raise HTTPException(422, "同一商品请合并数量后再提交")
-    conn = db(); details=[]; subtotal=0
+    owns_connection = conn is None
+    conn = conn or db(); details=[]; subtotal=0
     try:
         for item in items:
             row = conn.execute("SELECT * FROM products WHERE id=? AND status='ACTIVE'", (item.product_id,)).fetchone()
@@ -336,7 +367,8 @@ def calculate(items: list[CartItemIn], region: str) -> dict[str, Any]:
         tax = round(subtotal * (0.06 if region == "US" else 0.1 if region == "JP" else 0.03))
         return {"items": details, "region": region_payload(region), "subtotal": subtotal, "shipping": shipping, "tax": tax, "total": subtotal + shipping + tax}
     finally:
-        conn.close()
+        if owns_connection:
+            conn.close()
 
 
 def cart_payload(conn: sqlite3.Connection, user_id: str, region: str | None = None) -> dict[str, Any]:
@@ -435,16 +467,15 @@ def recommendation_items(region: str = "CN", lang: str = "zh", limit: int = 6, u
     ranked = []
     for row in rows:
         score = signal.get(row["id"], 0) + row["rating"] * 2 + min(row["stock"], 100) / 100
-        ranked.append((score, product_dict(row, region, lang)))
+        ranked.append((score, row))
     ranked.sort(key=lambda x: (-x[0], -x[1]["rating"], x[1]["id"]))
-    for score, item in ranked[:limit]:
+    items = []
+    for score, row in ranked[:limit]:
+        item = product_dict(row, region, lang)
         item["recommendation_score"] = round(score, 2)
         item["recommendation_reason"] = "与你的浏览、加购和购买行为相关" if signal.get(item["id"], 0) and user_id else "评分高、库存充足且适合当前目的地"
-    return [item for _, item in ranked[:limit]], strategy
-
-
-@app.on_event("startup")
-def startup() -> None: init_db()
+        items.append(item)
+    return items, strategy
 
 
 def user_payload(row: sqlite3.Row) -> dict[str, Any]:
@@ -473,6 +504,13 @@ def require_user(request: Request, roles: tuple[str, ...] = ()) -> sqlite3.Row:
     if roles and row["role"] not in roles:
         raise HTTPException(403, "当前账号没有执行此操作的权限")
     return row
+
+
+def optional_consumer(request: Request) -> str | None:
+    if not request.headers.get('Authorization'):
+        return None
+    user = require_user(request)
+    return user['id'] if user['role'] == 'consumer' else None
 
 
 @app.post("/api/v1/auth/register")
@@ -528,13 +566,19 @@ def regions(): return {"data": [region_payload(k) for k in REGIONS]}
 def list_products(region: str = "CN", lang: str = "zh", q: str = "", category: str = "", sort: str = "featured"):
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     conn=db(); rows=conn.execute("SELECT * FROM products WHERE status='ACTIVE' ORDER BY id DESC").fetchall(); conn.close()
-    q=q.strip().lower(); items=[product_dict(x,region,lang) for x in rows if (not q or q in x["title"].lower() or q in x["description"].lower() or any(q in t.lower() for t in json.loads(x["tags"]))) and (not category or x["category"]==category)]
+    q=q.strip().lower(); items=[]
+    for row in rows:
+        translations = json.loads(row["translations"])
+        searchable = [row["title"], row["description"], *json.loads(row["tags"]), *translations.values()]
+        if (not q or any(q in text.lower() for text in searchable)) and (not category or row["category"]==category):
+            items.append(product_dict(row,region,lang))
     if sort == "price_asc": items.sort(key=lambda x:x["price"])
     elif sort == "rating": items.sort(key=lambda x:-x["rating"])
     return {"data": items, "meta": {"total": len(items), "region": region, "language": lang}}
 
 @app.get("/api/v1/store/products/{product_id}")
 def get_product(product_id: int, region: str = "CN", lang: str = "zh"):
+    if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     conn=db(); row=conn.execute("SELECT * FROM products WHERE id=? AND status='ACTIVE'",(product_id,)).fetchone(); conn.close()
     if not row: raise HTTPException(404,"商品不存在")
     return {"data": product_dict(row,region,lang)}
@@ -584,10 +628,11 @@ def create_order(request: Request, payload: OrderIn):
     user = require_user(request, ("consumer",))
     if payload.email.strip().lower() != user["email"]:
         raise HTTPException(403, "订单邮箱必须与当前登录账号一致")
-    quote=calculate(payload.items,payload.region); oid="CB-"+datetime.now().strftime("%m%d")+"-"+uuid.uuid4().hex[:6].upper(); created=now()
+    oid="CB-"+datetime.now().strftime("%m%d")+"-"+uuid.uuid4().hex[:6].upper(); created=now()
     conn=db()
     try:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
+        quote=calculate(payload.items,payload.region,conn)
         for item in payload.items:
             changed = conn.execute("UPDATE products SET stock=stock-?, version=version+1, updated_at=? WHERE id=? AND status='ACTIVE' AND stock>=?",(item.quantity,created,item.product_id,item.quantity)).rowcount
             if changed != 1:
@@ -620,24 +665,22 @@ def order_timeline(request: Request, order_id: str, email: Optional[str] = None)
     return {"data":[dict(row) for row in rows]}
 
 @app.post("/api/v1/store/events")
-def event(request: Request, payload: dict[str, Any]):
-    event_type=payload.get("event_type","view")
-    if event_type not in {"view","cart_add","favorite","purchase","search"}: raise HTTPException(400,"不支持的行为类型")
-    region=payload.get("region","CN")
+def event(request: Request, payload: EventIn):
+    event_type=payload.event_type
+    region=payload.region
     if region not in REGIONS: raise HTTPException(400,"不支持的目的地")
-    user_id = None
-    try:
-        user_id = require_user(request)["id"]
-    except HTTPException as error:
-        if error.status_code != 401:
-            raise
-    conn=db(); conn.execute("INSERT INTO events(event_type,product_id,region,user_id,created_at) VALUES(?,?,?,?,?)",(event_type,payload.get("product_id"),region,user_id,now())); conn.commit(); conn.close(); return {"data":{"accepted":True}}
+    user_id = optional_consumer(request)
+    if payload.product_id is not None:
+        conn=db(); exists=conn.execute("SELECT 1 FROM products WHERE id=? AND status='ACTIVE'",(payload.product_id,)).fetchone(); conn.close()
+        if not exists: raise HTTPException(404, "商品不存在")
+    conn=db(); conn.execute("INSERT INTO events(event_type,product_id,region,user_id,created_at) VALUES(?,?,?,?,?)",(event_type,payload.product_id,region,user_id,now())); conn.commit(); conn.close(); return {"data":{"accepted":True}}
 
 @app.post("/api/v1/store/agent/chat")
 def agent_chat(request: Request, payload: AgentIn):
     text=payload.message.lower(); region=payload.region; lang=payload.language
     q="背包" if any(k in text for k in ["包","背包","旅行", "backpack", "travel"]) else "耳机" if any(k in text for k in ["耳机","降噪","headphone"]) else ""
     result=list_products(region,lang,q)
+    result["data"] = [item for item in result["data"] if item["stock"] > 0]
     message = "我先根据目的地、库存和预算给你筛了几款。你可以继续告诉我预算、用途或时效，我会缩小范围。" if result["data"] else "我暂时没有找到匹配商品，可以换一个关键词或放宽预算。"
     trace=["意图识别","商品检索","库存与区域价格过滤","结果重排"]
     user_id = None
@@ -835,9 +878,14 @@ def generate_listing(request: Request, payload: ListingIn):
 @app.post("/api/v1/merchant/listing-drafts/{draft_id}/approve")
 def approve_listing(request: Request, draft_id: str):
     require_user(request, ("merchant",))
-    conn=db(); row=conn.execute("SELECT * FROM listing_drafts WHERE id=?",(draft_id,)).fetchone()
-    if not row: conn.close(); raise HTTPException(404,"草稿不存在")
-    if row["status"] != "PENDING_REVIEW": conn.close(); raise HTTPException(409,"草稿已处理")
+    conn=db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        conn.close(); raise HTTPException(409, "草稿正在被其他审核操作处理")
+    row=conn.execute("SELECT * FROM listing_drafts WHERE id=?",(draft_id,)).fetchone()
+    if not row: conn.rollback(); conn.close(); raise HTTPException(404,"草稿不存在")
+    if row["status"] != "PENDING_REVIEW": conn.rollback(); conn.close(); raise HTTPException(409,"草稿已处理")
     created=now()
     try:
         payload = ProductCreate(title=row["title"], description=row["description"], category=row["category"], price_cny=row["price_cny"], stock=row["stock"], tags=[row["category"]], translations=json.loads(row["translations"]), status="ACTIVE")
@@ -884,7 +932,7 @@ def analytics(request: Request):
     require_user(request, ("merchant",))
     conn=db(); regions=[]
     for code, info in REGIONS.items():
-        rows=conn.execute("SELECT total,currency,status FROM orders WHERE region=?",(code,)).fetchall(); events=conn.execute("SELECT COUNT(*) c FROM events WHERE region=?",(code,)).fetchone(); sales_cny=sum(to_cny_minor(row["total"], row["currency"]) for row in rows if row["status"] != "REFUNDED"); regions.append({"region":code,"name":info["name"],"orders":len(rows),"sales":sales_cny,"views":events["c"],"conversion":round(len(rows)/events["c"]*100,1) if events["c"] else 0})
+        rows=conn.execute("SELECT total,currency,status FROM orders WHERE region=?",(code,)).fetchall(); events=conn.execute("SELECT COUNT(*) c FROM events WHERE region=? AND event_type='view'",(code,)).fetchone(); sales_cny=sum(to_cny_minor(row["total"], row["currency"]) for row in rows if row["status"] != "REFUNDED"); regions.append({"region":code,"name":info["name"],"orders":len(rows),"sales":sales_cny,"views":events["c"],"conversion":round(len(rows)/events["c"]*100,1) if events["c"] else 0})
     conn.close(); return {"data":{"regions":regions,"funnel":[{"name":"浏览","value":sum(r["views"] for r in regions)},{"name":"下单","value":sum(r["orders"] for r in regions)}]}}
 
 @app.get("/api/v1/merchant/agent-runs")
@@ -914,6 +962,8 @@ def recommendation_analytics(request: Request):
             "samples": sample["samples"],
             "cart_adds": adds["count"],
             "purchases": purchases["count"],
+            "cart_add_share": round(adds["count"] / sample["samples"] * 100, 2) if sample["samples"] else 0,
+            "purchase_share": round(purchases["count"] / sample["samples"] * 100, 2) if sample["samples"] else 0,
             "cart_add_rate": round(adds["count"] / sample["samples"] * 100, 2) if sample["samples"] else 0,
             "purchase_rate": round(purchases["count"] / sample["samples"] * 100, 2) if sample["samples"] else 0,
         }}

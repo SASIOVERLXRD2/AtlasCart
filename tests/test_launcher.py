@@ -54,6 +54,8 @@ class LauncherTest(unittest.TestCase):
                     for port, path in ((self.back, '/api/v1/health'), (self.front, '/')):
                         with opener.open(f'http://127.0.0.1:{port}{path}', timeout=.2) as response:
                             self.assertEqual(response.status, 200)
+                    with opener.open(f'http://127.0.0.1:{self.front}/app.js', timeout=.2) as response:
+                        self.assertIn('2026-10-08-phase6-v1', response.read().decode())
                     break
                 except OSError:
                     if process.poll() is not None:

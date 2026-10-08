@@ -1,0 +1,5 @@
+endpoint,before_median_ms,current_median_ms,before_p95_ms,current_p95_ms
+/store/recommendations?region=CN&limit=6,2.900,1.354,3.011,1.509
+/merchant/dashboard,2.489,2.476,2.647,2.617
+/merchant/analytics/overview,3.379,1.542,3.551,1.660
+/merchant/analytics/recommendations,7.253,4.901,7.456,5.298
