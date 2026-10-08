@@ -1,4 +1,5 @@
 import sys
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -199,5 +200,67 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(order.status_code, 200)
         remaining = self.client.get('/api/v1/store/cart', headers=self.consumer_headers).json()['data']['items']
         self.assertEqual([item['product']['id'] for item in remaining], [products[1]['id']])
+
+    def test_fifth_stage_personalized_cold_start_and_agent_feedback(self):
+        products = self.client.get('/api/v1/store/products').json()['data'][:2]
+        other = self.client.post('/api/v1/auth/register', json={
+            'email': 'fifth-stage@example.com', 'password': 'fifthpass123', 'display_name': '第五阶段用户'
+        }).json()['data']
+        other_headers = {'Authorization': f"Bearer {other['token']}"}
+
+        self.assertEqual(self.client.post('/api/v1/store/events', headers=self.consumer_headers,
+            json={'event_type': 'cart_add', 'product_id': products[0]['id'], 'region': 'CN'}).status_code, 200)
+        self.assertEqual(self.client.post('/api/v1/store/events', headers=other_headers,
+            json={'event_type': 'cart_add', 'product_id': products[1]['id'], 'region': 'CN'}).status_code, 200)
+        personal = self.client.get('/api/v1/store/recommendations?region=CN&limit=6', headers=self.consumer_headers)
+        self.assertEqual(personal.status_code, 200)
+        self.assertEqual(personal.json()['meta']['strategy'], 'personalized_implicit_feedback')
+        self.assertEqual(personal.json()['meta']['user_scope'], 'current_user')
+        personal_scores = {item['id']: item['recommendation_score'] for item in personal.json()['data']}
+        self.assertGreater(personal_scores[products[0]['id']], personal_scores[products[1]['id']])
+
+        anonymous = self.client.get('/api/v1/store/recommendations?region=CN&limit=3', headers={'Authorization': ''})
+        self.assertEqual(anonymous.status_code, 200)
+        self.assertEqual(anonymous.json()['meta']['strategy'], 'regional_cold_start')
+        self.assertEqual(anonymous.json()['meta']['user_scope'], 'regional_anonymous')
+
+        run = self.client.post('/api/v1/store/agent/chat', headers=self.consumer_headers,
+            json={'message': '想买一个旅行背包', 'region': 'CN', 'language': 'zh'})
+        self.assertEqual(run.status_code, 200)
+        run_id = run.json()['data']['run_id']
+        self.assertEqual(self.client.post(f'/api/v1/store/agent-runs/{run_id}/feedback',
+            headers=self.consumer_headers, json={'score': 5, 'helpful': True, 'comment': '符合需求'}).status_code, 200)
+        self.assertEqual(self.client.post(f'/api/v1/store/agent-runs/{run_id}/feedback',
+            headers=self.consumer_headers, json={'score': 4, 'helpful': True}).status_code, 409)
+        self.assertEqual(self.client.post(f'/api/v1/store/agent-runs/{run_id}/feedback',
+            headers=other_headers, json={'score': 1, 'helpful': False}).status_code, 403)
+
+        recommendation_stats = self.client.get('/api/v1/merchant/analytics/recommendations', headers=self.merchant_headers)
+        self.assertEqual(recommendation_stats.status_code, 200)
+        self.assertGreaterEqual(recommendation_stats.json()['data']['samples'], 2)
+        agent_stats = self.client.get('/api/v1/merchant/analytics/agents', headers=self.merchant_headers)
+        self.assertEqual(agent_stats.status_code, 200)
+        self.assertEqual(agent_stats.json()['data']['feedback_count'], 1)
+        self.assertEqual(agent_stats.json()['data']['avg_score'], 5)
+        self.assertEqual(agent_stats.json()['data']['helpful_rate'], 100)
+
+    def test_existing_agent_runs_schema_migrates(self):
+        migration_temp = tempfile.TemporaryDirectory()
+        migration_db = Path(migration_temp.name) / 'legacy.db'
+        conn = sqlite3.connect(migration_db)
+        conn.execute("CREATE TABLE agent_runs (id TEXT PRIMARY KEY, agent_type TEXT NOT NULL, input_text TEXT NOT NULL, output_text TEXT NOT NULL, trace TEXT NOT NULL, confidence REAL NOT NULL, created_at TEXT NOT NULL)")
+        conn.commit(); conn.close()
+        previous = app_module.DB_PATH
+        try:
+            app_module.DB_PATH = migration_db
+            app_module.init_db()
+            conn = sqlite3.connect(migration_db)
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(agent_runs)')}
+            self.assertIn('user_id', columns)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agent_feedback').fetchone()[0], 0)
+            conn.close()
+        finally:
+            app_module.DB_PATH = previous
+            migration_temp.cleanup()
 
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from backend import returns as returns_service
 from backend.returns import ReviewIn, RefundIn
@@ -23,7 +23,7 @@ from backend.catalog import ProductCreate, ProductUpdate, create as create_catal
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("ATLASCART_DB", str(ROOT / "data" / "shop.db")))
-BUILD_ID = "2026-10-08-returns-v1"
+BUILD_ID = "2026-10-08-phase5-v1"
 
 app = FastAPI(title="CrossBorder Agent Commerce API", version="1.0.0")
 app.add_middleware(
@@ -79,6 +79,11 @@ class SupportIn(BaseModel):
     order_id: Optional[str] = None
     region: str = "CN"
     language: str = "zh"
+
+class AgentFeedbackIn(BaseModel):
+    score: StrictInt = Field(ge=1, le=5)
+    helpful: StrictBool
+    comment: str = Field(default="", max_length=500)
 
 class ReturnIn(BaseModel):
     email: str = Field(min_length=3, max_length=120)
@@ -243,12 +248,27 @@ def init_db() -> None:
           output_text TEXT NOT NULL,
           trace TEXT NOT NULL,
           confidence REAL NOT NULL,
+          user_id TEXT,
           created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_feedback (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          run_id TEXT NOT NULL UNIQUE,
+          user_id TEXT NOT NULL,
+          score INTEGER NOT NULL CHECK(score BETWEEN 1 AND 5),
+          helpful INTEGER NOT NULL CHECK(helpful IN (0,1)),
+          comment TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(run_id) REFERENCES agent_runs(id),
+          FOREIGN KEY(user_id) REFERENCES users(id)
         );
         """
     )
     migrate_catalog(conn)
     returns_service.migrate(conn)
+    agent_columns = {row["name"] for row in conn.execute("PRAGMA table_info(agent_runs)").fetchall()}
+    if "user_id" not in agent_columns:
+        conn.execute("ALTER TABLE agent_runs ADD COLUMN user_id TEXT")
     order_columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
     if "user_id" not in order_columns:
         conn.execute("ALTER TABLE orders ADD COLUMN user_id TEXT")
@@ -382,19 +402,35 @@ def clear_cart(user_id: str) -> None:
         conn.close()
 
 
-def log_agent_run(agent_type: str, input_text: str, output_text: str, trace: list[str], confidence: float = 0.85) -> str:
+def log_agent_run(agent_type: str, input_text: str, output_text: str, trace: list[str], confidence: float = 0.85, user_id: str | None = None) -> str:
     run_id = "RUN-" + uuid.uuid4().hex[:10].upper()
     conn = db()
-    conn.execute("INSERT INTO agent_runs VALUES(?,?,?,?,?,?,?)", (run_id, agent_type, input_text, output_text, json.dumps(trace, ensure_ascii=False), confidence, now()))
+    conn.execute("INSERT INTO agent_runs(id,agent_type,input_text,output_text,trace,confidence,user_id,created_at) VALUES(?,?,?,?,?,?,?,?)", (run_id, agent_type, input_text, output_text, json.dumps(trace, ensure_ascii=False), confidence, user_id, now()))
     conn.commit(); conn.close()
     return run_id
 
 
-def recommendation_items(region: str = "CN", lang: str = "zh", limit: int = 6) -> list[dict[str, Any]]:
+def recommendation_items(region: str = "CN", lang: str = "zh", limit: int = 6, user_id: str | None = None) -> tuple[list[dict[str, Any]], str]:
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     conn = db()
     rows = conn.execute("SELECT * FROM products WHERE stock > 0 AND status='ACTIVE'").fetchall()
-    signal = {row["product_id"]: row["score"] for row in conn.execute("SELECT product_id, SUM(CASE event_type WHEN 'purchase' THEN 6 WHEN 'cart_add' THEN 4 WHEN 'favorite' THEN 3 WHEN 'view' THEN 1 ELSE 0 END) score FROM events WHERE region=? AND product_id IS NOT NULL GROUP BY product_id", (region,)).fetchall()}
+    if user_id:
+        signal_rows = conn.execute(
+            """SELECT product_id, SUM(CASE event_type WHEN 'purchase' THEN 8
+               WHEN 'cart_add' THEN 5 WHEN 'favorite' THEN 3 WHEN 'view' THEN 1 ELSE 0 END) score
+               FROM events WHERE user_id=? AND region=? AND product_id IS NOT NULL GROUP BY product_id""",
+            (user_id, region),
+        ).fetchall()
+        strategy = "personalized_implicit_feedback"
+    else:
+        signal_rows = conn.execute(
+            """SELECT product_id, SUM(CASE event_type WHEN 'purchase' THEN 6
+               WHEN 'cart_add' THEN 4 WHEN 'favorite' THEN 3 WHEN 'view' THEN 1 ELSE 0 END) score
+               FROM events WHERE user_id IS NULL AND region=? AND product_id IS NOT NULL GROUP BY product_id""",
+            (region,),
+        ).fetchall()
+        strategy = "regional_cold_start"
+    signal = {row["product_id"]: row["score"] for row in signal_rows}
     conn.close()
     ranked = []
     for row in rows:
@@ -403,8 +439,8 @@ def recommendation_items(region: str = "CN", lang: str = "zh", limit: int = 6) -
     ranked.sort(key=lambda x: (-x[0], -x[1]["rating"], x[1]["id"]))
     for score, item in ranked[:limit]:
         item["recommendation_score"] = round(score, 2)
-        item["recommendation_reason"] = "与你的浏览和加购行为相关" if signal.get(item["id"], 0) else "评分高、库存充足且适合当前目的地"
-    return [item for _, item in ranked[:limit]]
+        item["recommendation_reason"] = "与你的浏览、加购和购买行为相关" if signal.get(item["id"], 0) and user_id else "评分高、库存充足且适合当前目的地"
+    return [item for _, item in ranked[:limit]], strategy
 
 
 @app.on_event("startup")
@@ -508,8 +544,15 @@ def search(payload: dict[str, Any]):
     return list_products(payload.get("region","CN"), payload.get("lang","zh"), payload.get("q",""), payload.get("category",""), payload.get("sort","featured"))
 
 @app.get("/api/v1/store/recommendations")
-def recommendations(region: str = "CN", lang: str = "zh", limit: int = Query(default=6, ge=1, le=12)):
-    return {"data": recommendation_items(region, lang, limit), "meta": {"strategy": "rating + implicit behavior + stock", "region": region}}
+def recommendations(request: Request, region: str = "CN", lang: str = "zh", limit: int = Query(default=6, ge=1, le=12)):
+    user_id = None
+    try:
+        user_id = require_user(request, ("consumer",))["id"]
+    except HTTPException as error:
+        if error.status_code not in {401, 403}:
+            raise
+    items, strategy = recommendation_items(region, lang, limit, user_id)
+    return {"data": items, "meta": {"strategy": strategy, "user_scope": "current_user" if user_id else "regional_anonymous", "region": region}}
 
 @app.post("/api/v1/store/cart/preview")
 def cart_preview(payload: CartIn): return {"data": calculate(payload.items, payload.region)}
@@ -551,7 +594,7 @@ def create_order(request: Request, payload: OrderIn):
                 raise HTTPException(409, "库存已发生变化，请重新确认购物车")
         currency=quote["region"]["currency"]
         conn.execute("INSERT INTO orders(id,user_id,customer_name,email,address,region,currency,subtotal,shipping,tax,total,status,items,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(oid,user["id"],payload.customer_name,payload.email,payload.address,payload.region,currency,quote["subtotal"],quote["shipping"],quote["tax"],quote["total"],"PAID",json.dumps(quote["items"],ensure_ascii=False),created,created))
-        for item in payload.items: conn.execute("INSERT INTO events(event_type,product_id,region,created_at) VALUES('purchase',?,?,?)",(item.product_id,payload.region,created))
+        for item in payload.items: conn.execute("INSERT INTO events(event_type,product_id,region,user_id,created_at) VALUES('purchase',?,?,?,?)",(item.product_id,payload.region,user["id"],created))
         conn.execute("INSERT INTO shipment_events(order_id,status,title,detail,created_at) VALUES(?,?,?,?,?)",(oid,"PAID","订单已付款","模拟支付已完成，商家将准备发货。",created))
         ordered_product_ids = tuple({item.product_id for item in payload.items})
         placeholders = ",".join("?" for _ in ordered_product_ids)
@@ -591,13 +634,19 @@ def event(request: Request, payload: dict[str, Any]):
     conn=db(); conn.execute("INSERT INTO events(event_type,product_id,region,user_id,created_at) VALUES(?,?,?,?,?)",(event_type,payload.get("product_id"),region,user_id,now())); conn.commit(); conn.close(); return {"data":{"accepted":True}}
 
 @app.post("/api/v1/store/agent/chat")
-def agent_chat(payload: AgentIn):
+def agent_chat(request: Request, payload: AgentIn):
     text=payload.message.lower(); region=payload.region; lang=payload.language
     q="背包" if any(k in text for k in ["包","背包","旅行", "backpack", "travel"]) else "耳机" if any(k in text for k in ["耳机","降噪","headphone"]) else ""
     result=list_products(region,lang,q)
     message = "我先根据目的地、库存和预算给你筛了几款。你可以继续告诉我预算、用途或时效，我会缩小范围。" if result["data"] else "我暂时没有找到匹配商品，可以换一个关键词或放宽预算。"
     trace=["意图识别","商品检索","库存与区域价格过滤","结果重排"]
-    run_id=log_agent_run("shopping_guide",payload.message,message,trace,0.9 if result["data"] else 0.65)
+    user_id = None
+    try:
+        user_id = require_user(request, ("consumer",))["id"]
+    except HTTPException as error:
+        if error.status_code not in {401, 403}:
+            raise
+    run_id=log_agent_run("shopping_guide",payload.message,message,trace,0.9 if result["data"] else 0.65, user_id)
     return {"data":{"message":message,"intent":{"query":q,"region":region,"language":lang},"products":result["data"][:3],"trace":trace,"run_id":run_id,"confidence":0.9 if result["data"] else 0.65}}
 
 @app.post("/api/v1/store/agent/support")
@@ -622,8 +671,32 @@ def support_chat(request: Request, payload: SupportIn):
     else:
         answer="我暂时无法确认这件事。请提供订单号，或转人工客服继续处理。"
         trace += ["缺少可验证订单来源","建议人工处理"]; confidence=0.45; escalate=True
-    conn.close(); run_id=log_agent_run("customer_service",payload.message,answer,trace,confidence)
+    conn.close(); run_id=log_agent_run("customer_service",payload.message,answer,trace,confidence,user["id"])
     return {"data":{"message":answer,"trace":trace,"run_id":run_id,"confidence":confidence,"escalate":escalate,"sources":["订单实时状态" if order else "平台退换货政策"]}}
+
+
+@app.post("/api/v1/store/agent-runs/{run_id}/feedback")
+def agent_feedback(request: Request, run_id: str, payload: AgentFeedbackIn):
+    user = require_user(request, ("consumer",))
+    conn = db()
+    try:
+        run = conn.execute("SELECT id, user_id FROM agent_runs WHERE id=?", (run_id,)).fetchone()
+        if not run:
+            raise HTTPException(404, "Agent 运行记录不存在")
+        if run["user_id"] != user["id"]:
+            raise HTTPException(403, "只能评价自己的 Agent 运行记录")
+        try:
+            conn.execute(
+                "INSERT INTO agent_feedback(run_id,user_id,score,helpful,comment,created_at) VALUES(?,?,?,?,?,?)",
+                (run_id, user["id"], payload.score, int(payload.helpful), payload.comment.strip(), now()),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise HTTPException(409, "该运行记录已经评价过")
+        return {"data": {"run_id": run_id, "score": payload.score, "helpful": payload.helpful}}
+    finally:
+        conn.close()
 
 @app.post("/api/v1/store/orders/{order_id}/returns")
 def request_return(request: Request, order_id: str, payload: ReturnIn):
@@ -819,6 +892,63 @@ def merchant_agent_runs(request: Request, limit: int = Query(default=10, ge=1, l
     require_user(request, ("merchant",))
     conn=db(); rows=conn.execute("SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT ?",(limit,)).fetchall(); conn.close()
     return {"data":[{**dict(row),"trace":json.loads(row["trace"])} for row in rows]}
+
+
+@app.get("/api/v1/merchant/analytics/recommendations")
+def recommendation_analytics(request: Request):
+    require_user(request, ("merchant",))
+    conn = db()
+    try:
+        sample = conn.execute(
+            "SELECT COUNT(*) AS samples, COUNT(DISTINCT user_id) AS users FROM events WHERE event_type IN ('view','cart_add','favorite','purchase')"
+        ).fetchone()
+        products = conn.execute(
+            "SELECT COUNT(DISTINCT product_id) AS count FROM events WHERE product_id IS NOT NULL AND event_type IN ('view','cart_add','favorite','purchase')"
+        ).fetchone()
+        adds = conn.execute("SELECT COUNT(*) AS count FROM events WHERE event_type='cart_add'").fetchone()
+        purchases = conn.execute("SELECT COUNT(*) AS count FROM events WHERE event_type='purchase'").fetchone()
+        return {"data": {
+            "strategy": "personalized_implicit_feedback + regional_cold_start",
+            "users": sample["users"],
+            "products": products["count"],
+            "samples": sample["samples"],
+            "cart_adds": adds["count"],
+            "purchases": purchases["count"],
+            "cart_add_rate": round(adds["count"] / sample["samples"] * 100, 2) if sample["samples"] else 0,
+            "purchase_rate": round(purchases["count"] / sample["samples"] * 100, 2) if sample["samples"] else 0,
+        }}
+    finally:
+        conn.close()
+
+
+@app.get("/api/v1/merchant/analytics/agents")
+def agent_analytics(request: Request):
+    require_user(request, ("merchant",))
+    conn = db()
+    try:
+        totals = conn.execute(
+            "SELECT COUNT(*) AS total, SUM(agent_type='shopping_guide') AS shopping_guide, SUM(agent_type='customer_service') AS customer_service, COALESCE(AVG(confidence),0) AS avg_confidence FROM agent_runs"
+        ).fetchone()
+        feedback = conn.execute(
+            "SELECT COUNT(*) AS count, COALESCE(AVG(score),0) AS avg_score, COALESCE(AVG(helpful),0) AS helpful_rate FROM agent_feedback"
+        ).fetchone()
+        recent = conn.execute(
+            """SELECT r.id, r.agent_type, r.confidence, r.created_at, f.score, f.helpful
+               FROM agent_runs r LEFT JOIN agent_feedback f ON f.run_id=r.id
+               ORDER BY r.created_at DESC LIMIT 10"""
+        ).fetchall()
+        return {"data": {
+            "total": totals["total"],
+            "shopping_guide": totals["shopping_guide"] or 0,
+            "customer_service": totals["customer_service"] or 0,
+            "avg_confidence": round(totals["avg_confidence"], 4),
+            "feedback_count": feedback["count"],
+            "avg_score": round(feedback["avg_score"], 2),
+            "helpful_rate": round(feedback["helpful_rate"] * 100, 2),
+            "recent": [dict(row) for row in recent],
+        }}
+    finally:
+        conn.close()
 
 @app.get("/api/v1/merchant/returns")
 def merchant_returns(request: Request):

@@ -39,6 +39,7 @@ for name in ("fastapi", "uvicorn", "pydantic"):
 PY
 
 mkdir -p .logs
+expected_backend_build=$("$PYTHON" -c 'from backend.app import BUILD_ID; print(BUILD_ID)')
 
 port_open() {
   "$PYTHON" - "$1" <<'PY'
@@ -57,14 +58,14 @@ frontend_assets_current=false
 if backend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:8188/api/v1/health 2>/dev/null); then
   if [[ "$backend_body" == *'"service":"commerce-api"'* ]]; then
     backend_ready=true
-    if [[ "$backend_body" == *'"build":"2026-10-08-returns-v1"'* ]]; then backend_build_current=true; fi
+    if [[ "$backend_body" == *"\"build\":\"$expected_backend_build\""* ]]; then backend_build_current=true; fi
   fi
 fi
 if frontend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:5166/ 2>/dev/null); then
   if [[ "$frontend_body" == *'AtlasCart'* ]]; then frontend_ready=true; fi
 fi
 if [[ "$frontend_ready" == true ]] && frontend_assets=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:5166/app.js 2>/dev/null); then
-  if [[ "$frontend_assets" == *'data-cart-inc'* && "$frontend_assets" == *'cart-select-all'* ]]; then
+  if [[ "$frontend_assets" == *'data-cart-inc'* && "$frontend_assets" == *'attachAgentFeedback'* && "$frontend_assets" == *'agent-metrics'* ]]; then
     frontend_assets_current=true
   fi
 fi
