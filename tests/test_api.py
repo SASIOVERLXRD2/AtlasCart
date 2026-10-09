@@ -13,6 +13,11 @@ from fastapi.testclient import TestClient
 
 class CommerceApiTest(unittest.TestCase):
     def setUp(self):
+        # 即使开发者已填写真实 key，回归测试也不消耗外部服务额度。
+        for name in ('qwen_chat', 'amap_geocode'):
+            mock = patch.object(app_module, name, return_value=None)
+            mock.start()
+            self.addCleanup(mock.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.original_db = app_module.DB_PATH
         app_module.DB_PATH = Path(self.temp.name) / 'shop.db'
@@ -93,6 +98,22 @@ class CommerceApiTest(unittest.TestCase):
         agent=self.client.post('/api/v1/store/agent/chat',json={'message':'日本短途旅行背包','region':'JP','language':'ja'}); self.assertEqual(agent.status_code,200); self.assertGreater(len(agent.json()['data']['products']),0)
         draft=self.client.post('/api/v1/merchant/listing-drafts/generate',json={'title':'测试新品','description':'这是一个用于验证上架审核链路的跨境商品描述。','price_cny':1000,'stock':3},headers=self.merchant_headers); self.assertEqual(draft.status_code,200)
         draft_id=draft.json()['data']['id']; self.assertEqual(self.client.post(f'/api/v1/merchant/listing-drafts/{draft_id}/approve',headers=self.merchant_headers).status_code,200); self.assertEqual(self.client.post(f'/api/v1/merchant/listing-drafts/{draft_id}/approve',headers=self.merchant_headers).status_code,409)
+
+    def test_qwen_branch_listing_autofill_and_amap_map_contract(self):
+        with patch.object(app_module, 'qwen_chat', return_value='{"description":"适合城市出行的测试新品详情。","en":"Test New Product","ja":"テスト新商品","tags":["便携"]}'):
+            fuzzy = self.client.post('/api/v1/store/agent/chat', json={'message':'我想买点东西，但还没想好','region':'CN'}).json()['data']
+            self.assertEqual(fuzzy['strategy'], 'qwen')
+            draft = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
+                json={'title':'测试新品','category':'户外生活','price_cny':1234,'stock':7}).json()['data']
+            self.assertEqual(draft['generation_source'], 'qwen')
+            self.assertEqual(draft['price_cny'], 1234); self.assertEqual(draft['stock'], 7)
+            self.assertEqual(draft['description'], '适合城市出行的测试新品详情。')
+        product = self.client.get('/api/v1/store/products').json()['data'][0]
+        order = self.client.post('/api/v1/store/orders', json={'region':'CN','items':[{'product_id':product['id'],'quantity':1}],
+            'customer_name':'地图用户','address':'上海市浦东新区世纪大道1号','email':'demo@example.com'}).json()['data']
+        map_response = self.client.get(f'/api/v1/store/orders/{order["id"]}/map').json()['data']
+        self.assertEqual(map_response['origin']['address'], '上海市浦东新区世纪大道1号')
+        self.assertEqual(len(map_response['polyline']), 3)
 
     def test_merchant_product_crud_publish_version_and_order_snapshot(self):
         payload = {

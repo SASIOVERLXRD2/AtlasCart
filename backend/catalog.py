@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
@@ -80,27 +80,27 @@ class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_version: StrictInt = Field(gt=0)
-    title: str | None = Field(default=None, min_length=2, max_length=120)
-    description: str | None = Field(default=None, min_length=10, max_length=2000)
-    category: ProductCategory | None = None
-    price_cny: StrictInt | None = Field(default=None, gt=0, le=100_000_000)
-    stock: StrictInt | None = Field(default=None, ge=0, le=100_000)
-    tags: list[str] | None = Field(default=None, max_length=8)
-    translations: dict[str, str] | None = None
+    title: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    description: Optional[str] = Field(default=None, min_length=10, max_length=2000)
+    category: Optional[ProductCategory] = None
+    price_cny: Optional[StrictInt] = Field(default=None, gt=0, le=100_000_000)
+    stock: Optional[StrictInt] = Field(default=None, ge=0, le=100_000)
+    tags: Optional[list[str]] = Field(default=None, max_length=8)
+    translations: Optional[dict[str, str]] = None
 
     @field_validator("title", "description", mode="before")
     @classmethod
-    def trim_update_text(cls, value: str | None) -> str | None:
+    def trim_update_text(cls, value: Optional[str]) -> Optional[str]:
         return None if value is None else _text(value)
 
     @field_validator("category", mode="before")
     @classmethod
-    def trim_update_category(cls, value: str | None) -> str | None:
+    def trim_update_category(cls, value: Optional[str]) -> Optional[str]:
         return None if value is None else _text(value)
 
     @field_validator("tags", mode="before")
     @classmethod
-    def clean_update_tags(cls, value: list[str] | None) -> list[str] | None:
+    def clean_update_tags(cls, value: Optional[list[str]]) -> Optional[list[str]]:
         if value is None:
             return None
         if not isinstance(value, list):
@@ -114,7 +114,7 @@ class ProductUpdate(BaseModel):
 
     @field_validator("translations", mode="before")
     @classmethod
-    def clean_update_translations(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+    def clean_update_translations(cls, value: Optional[dict[str, str]]) -> Optional[dict[str, str]]:
         if value is None:
             return None
         return ProductCreate.clean_translations(value)

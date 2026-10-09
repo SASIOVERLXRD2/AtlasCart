@@ -65,43 +65,29 @@ if frontend_body=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.
   if [[ "$frontend_body" == *'AtlasCart'* ]]; then frontend_ready=true; fi
 fi
 if [[ "$frontend_ready" == true ]] && frontend_assets=$(curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:5166/app.js 2>/dev/null); then
-  if [[ "$frontend_assets" == *"FRONTEND_BUILD = '2026-10-08-phase6-v1'"* ]]; then
-    frontend_assets_current=true
-  fi
+  if [[ "$frontend_assets" == "$(cat frontend/app.js)" ]]; then frontend_assets_current=true; fi
 fi
 
-# 已有的是本项目旧版前端时自动重启，避免复用旧进程继续提供旧资源。
-if [[ "$frontend_ready" == true && "$frontend_assets_current" != true ]]; then
-  existing_frontend_pid=$(lsof -t -iTCP:5166 -sTCP:LISTEN 2>/dev/null | head -n 1 || true)
-  existing_frontend_command=""
-  if [[ -n "$existing_frontend_pid" ]]; then
-    existing_frontend_command=$(ps -p "$existing_frontend_pid" -o command= 2>/dev/null || true)
-  fi
-  if [[ "$existing_frontend_command" == *"$PWD/frontend/serve.py"* ]]; then
-    kill "$existing_frontend_pid" 2>/dev/null || true
-    for ((wait_attempt=0; wait_attempt<20; wait_attempt++)); do
-      if ! port_open 5166; then break; fi
-      sleep 0.1
-    done
-    frontend_ready=false
-  fi
-fi
-
-# 已有的是本项目旧版后端时自动重启，避免沿用旧接口和旧数据库进程。
-if [[ "$backend_ready" == true && "$backend_build_current" != true ]]; then
-  existing_backend_pid=$(lsof -t -iTCP:8188 -sTCP:LISTEN 2>/dev/null | head -n 1 || true)
-  existing_backend_command=""
-  if [[ -n "$existing_backend_pid" ]]; then
-    existing_backend_command=$(ps -p "$existing_backend_pid" -o command= 2>/dev/null || true)
-  fi
-  if [[ "$existing_backend_command" == *"uvicorn backend.app:app"* ]]; then
-    kill "$existing_backend_pid" 2>/dev/null || true
-    for ((wait_attempt=0; wait_attempt<20; wait_attempt++)); do
-      if ! port_open 8188; then break; fi
-      sleep 0.1
-    done
-    backend_ready=false
-  fi
+# 重启旧实例时同时停止项目服务，等待旧启动器完成清理，避免它杀掉新服务。
+if [[ ( "$backend_ready" == true && "$backend_build_current" != true ) ||
+      ( "$frontend_ready" == true && "$frontend_assets_current" != true ) ]]; then
+  for port in 8188 5166; do
+    existing_pid=$(lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)
+    if [[ -z "$existing_pid" ]]; then continue; fi
+    existing_command=$(ps -p "$existing_pid" -o command= 2>/dev/null || true)
+    existing_cwd=$(lsof -a -p "$existing_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+    if [[ "$existing_cwd" == "$PWD" || "$existing_cwd" == "$PWD/frontend" ]]; then
+      if [[ "$existing_command" == *"uvicorn backend.app:app"* || "$existing_command" == *"frontend/serve.py"* ]]; then
+        kill "$existing_pid" 2>/dev/null || true
+      fi
+    fi
+  done
+  for ((wait_attempt=0; wait_attempt<50; wait_attempt++)); do
+    if ! port_open 8188 && ! port_open 5166; then break; fi
+    sleep 0.1
+  done
+  backend_ready=false
+  frontend_ready=false
 fi
 
 if [[ "$backend_ready" != true ]] && port_open 8188; then
@@ -118,7 +104,7 @@ if [[ "$backend_ready" != true ]]; then
   backend_pid=$!
 fi
 if [[ "$frontend_ready" != true ]]; then
-  "$PYTHON" -u frontend/serve.py >.logs/frontend.log 2>&1 &
+  "$PYTHON" -u "$PWD/frontend/serve.py" >.logs/frontend.log 2>&1 &
   frontend_pid=$!
 fi
 

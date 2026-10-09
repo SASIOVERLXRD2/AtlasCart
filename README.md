@@ -49,11 +49,27 @@ python3 frontend/serve.py
 - 响应式页面：桌面端网格、移动端单列布局、导购抽屉和结算弹窗。
 - 第六阶段验收：覆盖交易边界、并发库存、重复审核、退款事务回滚、数据库迁移和浏览器流程；为事件、订单、售后、物流和 Agent 查询建立索引；基准数据和答辩脚本见 [第六阶段验收与论文材料](docs/第六阶段验收与论文材料.md)。
 
-导购、客服、翻译和推荐使用可重复的本地演示逻辑，模块边界已为真实 LLM、向量检索和推荐模型预留替换点；真实支付、物流和清关平台不在本地演示范围内。
+导购和商品上新 Agent 支持通过 `.env` 接入千问 OpenAI 兼容接口；未填写 key 时使用可重复的本地兜底，测试和演示不依赖网络。商品上新只由人工填写价格和库存，详情描述按类目生成并在发布前人工审核。物流统一从“上海市浦东新区世纪大道1号”发出，订单物流详情可加载高德地图轨迹；真实承运商轨迹仍需后续接入物流服务商。
 
 金额接口统一使用各币种的最小货币单位：CNY/USD 使用分，JPY 使用日元整数；商品和订单保留目标币种，商家汇总同时返回原币种明细和折算后的人民币分。测试使用临时 SQLite 数据库，不会清理或修改 `data/shop.db`。
 
 本地演示账号：消费者 `demo@example.com / demo1234`；商家 `merchant@example.com / merchant1234`。注册接口只创建消费者账号，商家账号需要由平台侧配置。
+
+## 外部服务配置
+
+复制 `.env.example` 为 `.env`，只在服务端填写真实密钥：
+
+```bash
+cp .env.example .env
+```
+
+- `QWEN_API_KEY` 或 `DASHSCOPE_API_KEY`：千问 API Key；默认模型为 `qwen-plus`，模糊导购问题和商品详情生成会调用它。
+- `AMAP_WEB_KEY`：高德 Web 服务 API Key，用于后端地址解析。
+- `AMAP_JS_KEY`：高德 Web 端（JS API）Key，用于浏览器地图。
+- `AMAP_SECURITY_CODE`：高德 JS API 安全密钥（若控制台要求）。
+- `SHIP_FROM_ADDRESS`：统一发货地址，默认值为 `上海市浦东新区世纪大道1号`。
+
+密钥不会写入代码、数据库或接口响应。高德地图申请入口：[高德开放平台](https://lbs.amap.com/)，Web 服务地理编码接口见[官方文档](https://lbs.amap.com/api/webservice/guide/api/georegeo)。千问兼容接口使用[阿里云百炼官方文档](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)中的 `https://dashscope.aliyuncs.com/compatible-mode/v1`。
 
 ## 测试
 
@@ -71,6 +87,7 @@ python3 scripts/benchmark.py
 
 ```text
 backend/app.py       FastAPI API、鉴权、订单与 Agent 业务服务
+backend/integrations.py  千问与高德的无依赖 API 适配和 `.env` 配置
 backend/catalog.py   商品字段校验、状态流转和乐观版本控制
 docs/购物车与订单接口.md 购物车持久化、订单归属和接口约束
 docs/第六阶段验收与论文材料.md 第六阶段验收、性能基准和答辩演示脚本

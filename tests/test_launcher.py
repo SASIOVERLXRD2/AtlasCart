@@ -55,7 +55,7 @@ class LauncherTest(unittest.TestCase):
                         with opener.open(f'http://127.0.0.1:{port}{path}', timeout=.2) as response:
                             self.assertEqual(response.status, 200)
                     with opener.open(f'http://127.0.0.1:{self.front}/app.js', timeout=.2) as response:
-                        self.assertIn('2026-10-08-phase6-v1', response.read().decode())
+                        self.assertIn('2026-10-08-agent-integrations-v2', response.read().decode())
                     break
                 except OSError:
                     if process.poll() is not None:
@@ -95,6 +95,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('启动失败', result.stderr)
         self.assert_ports_free()
+
 
 
 if __name__ == '__main__':

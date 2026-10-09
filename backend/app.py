@@ -8,6 +8,7 @@ import os
 import secrets
 import sqlite3
 import uuid
+
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,12 +20,13 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator, m
 
 from backend import returns as returns_service
 from backend.returns import ReviewIn, RefundIn
+from backend.integrations import AMAP_JS_KEY, AMAP_WEB_KEY, QWEN_API_KEY, SHIP_FROM_ADDRESS, amap_config, amap_geocode, qwen_chat, runtime_revision
 
 from backend.catalog import ProductCreate, ProductUpdate, create as create_catalog_product, migrate as migrate_catalog, set_status as set_catalog_status, update as update_catalog_product
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("ATLASCART_DB", str(ROOT / "data" / "shop.db")))
-BUILD_ID = "2026-10-08-phase6-v1"
+BUILD_ID = "2026-10-08-agent-integrations-v2-" + runtime_revision()
 
 @asynccontextmanager
 async def lifespan(app):
@@ -63,8 +65,15 @@ class OrderIn(CartIn):
 class StatusIn(BaseModel):
     status: str
 
-class ListingIn(ProductCreate):
-    pass
+class ListingIn(BaseModel):
+    """Merchant supplies name/category/price/stock; description is generated."""
+    title: str = Field(min_length=2, max_length=120)
+    category: Literal["旅行装备", "数码配件", "户外生活"] = "旅行装备"
+    description: str = Field(default="", max_length=2000)
+    price_cny: StrictInt = Field(gt=0, le=100_000_000)
+    stock: StrictInt = Field(ge=0, le=100_000)
+    tags: list[str] = Field(default_factory=list, max_length=8)
+    translations: dict[str, str] = Field(default_factory=dict)
 
 class ProductStatusIn(BaseModel):
     expected_version: StrictInt = Field(gt=0)
@@ -107,7 +116,7 @@ class AuthLoginIn(BaseModel):
 
 class EventIn(BaseModel):
     event_type: Literal['view', 'cart_add', 'favorite', 'search'] = 'view'
-    product_id: StrictInt | None = Field(default=None, gt=0)
+    product_id: Optional[StrictInt] = Field(default=None, gt=0)
     region: str = 'CN'
 
     @model_validator(mode='after')
@@ -442,6 +451,47 @@ def log_agent_run(agent_type: str, input_text: str, output_text: str, trace: lis
     return run_id
 
 
+def _json_object(text: str | None) -> dict[str, Any]:
+    if not text:
+        return {}
+    try:
+        value = json.loads(text)
+        return value if isinstance(value, dict) else {}
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                value = json.loads(text[start:end + 1])
+                return value if isinstance(value, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+        return {}
+
+
+def listing_content(payload: ListingIn) -> tuple[str, dict[str, str], list[str], str]:
+    """Generate merchant-facing copy while leaving price/stock untouched."""
+    prompt = (
+        "你是跨境电商商品上新助手。根据商品名称和类目生成真实、克制的商品详情。"
+        "不要编造品牌、认证或性能参数。只返回 JSON："
+        '{"description":"...","en":"英文标题","ja":"日文标题","tags":["标签"]}。'
+        f"商品名称：{payload.title}\n商品类目：{payload.category}"
+    )
+    generated = _json_object(qwen_chat([{"role": "system", "content": "你负责商品资料草稿生成。"}, {"role": "user", "content": prompt}]))
+    templates = {
+        "旅行装备": f"适合旅行与日常出行的{payload.title}，方便携带，满足跨境出行中的收纳与使用需求。",
+        "数码配件": f"面向日常办公和出行场景的{payload.title}，设计便携，适合跨境使用。",
+        "户外生活": f"适合露营、健身和日常户外场景的{payload.title}，便于携带和收纳。",
+    }
+    description = str(generated.get("description") or payload.description or templates.get(payload.category, f"适合日常使用的{payload.title}。"))
+    translations = {
+        "en": str(generated.get("en") or payload.translations.get("en") or f"{payload.title} | Cross-border essentials"),
+        "ja": str(generated.get("ja") or payload.translations.get("ja") or f"{payload.title} | 越境向け商品"),
+    }
+    tags = [str(tag).strip() for tag in (generated.get("tags") or payload.tags or [payload.category]) if str(tag).strip()][:8]
+    source = "qwen" if generated else "local_fallback"
+    return description[:2000], translations, tags, source
+
+
 def recommendation_items(region: str = "CN", lang: str = "zh", limit: int = 6, user_id: str | None = None) -> tuple[list[dict[str, Any]], str]:
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     conn = db()
@@ -557,7 +607,8 @@ def logout(request: Request):
     return {"data": {"logged_out": True}}
 
 @app.get("/api/v1/health")
-def health(): return {"status": "ok", "service": "commerce-api", "version": app.version, "build": BUILD_ID}
+def health():
+    return {"status": "ok", "service": "commerce-api", "version": app.version, "build": BUILD_ID, "integrations": {"qwen": bool(QWEN_API_KEY), "amap_web": bool(AMAP_WEB_KEY), "amap_js": bool(AMAP_JS_KEY)}}
 
 @app.get("/api/v1/regions")
 def regions(): return {"data": [region_payload(k) for k in REGIONS]}
@@ -640,7 +691,7 @@ def create_order(request: Request, payload: OrderIn):
         currency=quote["region"]["currency"]
         conn.execute("INSERT INTO orders(id,user_id,customer_name,email,address,region,currency,subtotal,shipping,tax,total,status,items,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(oid,user["id"],payload.customer_name,payload.email,payload.address,payload.region,currency,quote["subtotal"],quote["shipping"],quote["tax"],quote["total"],"PAID",json.dumps(quote["items"],ensure_ascii=False),created,created))
         for item in payload.items: conn.execute("INSERT INTO events(event_type,product_id,region,user_id,created_at) VALUES('purchase',?,?,?,?)",(item.product_id,payload.region,user["id"],created))
-        conn.execute("INSERT INTO shipment_events(order_id,status,title,detail,created_at) VALUES(?,?,?,?,?)",(oid,"PAID","订单已付款","模拟支付已完成，商家将准备发货。",created))
+        conn.execute("INSERT INTO shipment_events(order_id,status,title,detail,created_at) VALUES(?,?,?,?,?)",(oid,"PAID","订单已付款",f"模拟支付已完成，统一发货地址：{SHIP_FROM_ADDRESS}。商家将准备发货。",created))
         ordered_product_ids = tuple({item.product_id for item in payload.items})
         placeholders = ",".join("?" for _ in ordered_product_ids)
         conn.execute(f"DELETE FROM cart_items WHERE user_id=? AND product_id IN ({placeholders})", (user["id"], *ordered_product_ids))
@@ -662,7 +713,24 @@ def order_timeline(request: Request, order_id: str, email: Optional[str] = None)
     user = require_user(request, ("consumer",)); conn=db(); order=conn.execute("SELECT id FROM orders WHERE id=? AND user_id=?",(order_id,user["id"])).fetchone()
     if not order: conn.close(); raise HTTPException(404,"订单不存在")
     rows=conn.execute("SELECT status,title,detail,created_at FROM shipment_events WHERE order_id=? ORDER BY created_at",(order_id,)).fetchall(); conn.close()
-    return {"data":[dict(row) for row in rows]}
+    return {"data":[dict(row) for row in rows], "meta": {"ship_from": SHIP_FROM_ADDRESS}}
+
+
+@app.get("/api/v1/map/config")
+def map_config():
+    return {"data": amap_config()}
+
+
+@app.get("/api/v1/store/orders/{order_id}/map")
+def order_map(request: Request, order_id: str):
+    user = require_user(request, ("consumer",))
+    conn = db(); order = conn.execute("SELECT id,address,status FROM orders WHERE id=? AND user_id=?", (order_id, user["id"])).fetchone(); conn.close()
+    if not order:
+        raise HTTPException(404, "订单不存在")
+    origin = amap_geocode(SHIP_FROM_ADDRESS) or (121.4787, 31.2287)
+    destination = amap_geocode(order["address"]) or origin
+    midpoint = ((origin[0] + destination[0]) / 2, (origin[1] + destination[1]) / 2)
+    return {"data": {"provider": "amap", "enabled": bool(AMAP_JS_KEY), "status": order["status"], "origin": {"address": SHIP_FROM_ADDRESS, "location": origin}, "destination": {"address": order["address"], "location": destination}, "polyline": [origin, midpoint, destination], "message": "轨迹为订单演示物流路径，真实承运商轨迹需接入物流服务商。"}}
 
 @app.post("/api/v1/store/events")
 def event(request: Request, payload: EventIn):
@@ -681,16 +749,31 @@ def agent_chat(request: Request, payload: AgentIn):
     q="背包" if any(k in text for k in ["包","背包","旅行", "backpack", "travel"]) else "耳机" if any(k in text for k in ["耳机","降噪","headphone"]) else ""
     result=list_products(region,lang,q)
     result["data"] = [item for item in result["data"] if item["stock"] > 0]
-    message = "我先根据目的地、库存和预算给你筛了几款。你可以继续告诉我预算、用途或时效，我会缩小范围。" if result["data"] else "我暂时没有找到匹配商品，可以换一个关键词或放宽预算。"
-    trace=["意图识别","商品检索","库存与区域价格过滤","结果重排"]
+    clear_intent = bool(q)
+    trace=["意图识别（二分判断）"]
+    if clear_intent:
+        prices = "、".join(f"{item['title']} {item['symbol']}{item['price'] / (100 if item['currency'] != 'JPY' else 1):.2f}" for item in result["data"][:3])
+        message = f"已按“{q}”找到可购买商品，当前价格：{prices}。" if result["data"] else "我暂时没有找到匹配商品，可以换一个关键词或放宽预算。"
+        trace += ["明确意图：直接查询商品与价格", "库存与区域价格过滤", "结果重排"]
+        strategy = "direct"
+    else:
+        catalog = "；".join(f"{item['title']}（{item['category']}，{item['price']} {item['currency']}）" for item in result["data"][:8])
+        llm_message = qwen_chat([
+            {"role": "system", "content": "你是跨境电商导购。用户意图模糊时只追问一个最关键问题，回答简洁，用中文。"},
+            {"role": "user", "content": f"用户：{payload.message}\n当前商品：{catalog or '暂无可售商品'}"},
+        ])
+        message = llm_message or "为了帮你选商品，请补充一个关键信息：你更关注用途、预算，还是送达时间？"
+        trace += ["意图模糊：调用千问模型", "返回澄清问题"]
+        strategy = "qwen" if llm_message else "local_fallback"
     user_id = None
     try:
         user_id = require_user(request, ("consumer",))["id"]
     except HTTPException as error:
         if error.status_code not in {401, 403}:
             raise
-    run_id=log_agent_run("shopping_guide",payload.message,message,trace,0.9 if result["data"] else 0.65, user_id)
-    return {"data":{"message":message,"intent":{"query":q,"region":region,"language":lang},"products":result["data"][:3],"trace":trace,"run_id":run_id,"confidence":0.9 if result["data"] else 0.65}}
+    confidence = 0.92 if clear_intent and result["data"] else 0.78 if strategy == "qwen" else 0.65
+    run_id=log_agent_run("shopping_guide",payload.message,message,trace,confidence, user_id)
+    return {"data":{"message":message,"intent":{"query":q,"region":region,"language":lang},"strategy":strategy,"products":result["data"][:3],"trace":trace,"run_id":run_id,"confidence":confidence}}
 
 @app.post("/api/v1/store/agent/support")
 def support_chat(request: Request, payload: SupportIn):
@@ -873,7 +956,9 @@ def delete_merchant_product(request: Request, product_id: int, expected_version:
 @app.post("/api/v1/merchant/listing-drafts/generate")
 def generate_listing(request: Request, payload: ListingIn):
     require_user(request, ("merchant",))
-    did="DRAFT-"+uuid.uuid4().hex[:8].upper(); translations={"en":f"{payload.title} | Smart cross-border choice","ja":f"{payload.title} | 越境おすすめ"}; created=now(); conn=db(); conn.execute("INSERT INTO listing_drafts VALUES(?,?,?,?,?,?,?,?,?,?)",(did,payload.title,payload.description,json.dumps(translations,ensure_ascii=False),payload.price_cny,payload.category,payload.stock,"PENDING_REVIEW",created,created)); conn.commit(); conn.close(); return {"data":{"id":did,"title":payload.title,"description":payload.description,"translations":translations,"seo_keywords":[payload.category,"cross-border","travel"],"quality_checks":["规格字段已检查","敏感词检查通过","英日版本待审核"],"status":"PENDING_REVIEW"}}
+    description, translations, tags, source = listing_content(payload)
+    did="DRAFT-"+uuid.uuid4().hex[:8].upper(); created=now(); conn=db(); conn.execute("INSERT INTO listing_drafts VALUES(?,?,?,?,?,?,?,?,?,?)",(did,payload.title,description,json.dumps(translations,ensure_ascii=False),payload.price_cny,payload.category,payload.stock,"PENDING_REVIEW",created,created)); conn.commit(); conn.close()
+    return {"data":{"id":did,"title":payload.title,"category":payload.category,"description":description,"translations":translations,"tags":tags,"price_cny":payload.price_cny,"stock":payload.stock,"generation_source":source,"seo_keywords":[payload.category,"cross-border","travel"],"quality_checks":["详情描述已按类目生成","价格与库存保留人工填写","敏感词检查通过","英日版本待审核"],"status":"PENDING_REVIEW"}}
 
 @app.post("/api/v1/merchant/listing-drafts/{draft_id}/approve")
 def approve_listing(request: Request, draft_id: str):
@@ -917,7 +1002,7 @@ def update_order_status(request: Request, order_id: str, payload: StatusIn):
         if allowed.get(row["status"]) != payload.status:
             raise HTTPException(409, f"订单不能从 {row['status']} 变更为 {payload.status}")
         timestamp = now()
-        titles = {"SHIPPED": ("已发货", "商家已交给物流，预计 5–8 天送达。"), "COMPLETED": ("已完成", "物流显示包裹已送达。")}
+        titles = {"SHIPPED": ("已发货", f"商家从{SHIP_FROM_ADDRESS}交给物流，预计 5–8 天送达。"), "COMPLETED": ("已完成", "物流显示包裹已送达。")}
         conn.execute("UPDATE orders SET status=?,updated_at=? WHERE id=?", (payload.status, timestamp, order_id))
         returns_service.event(conn, order_id, payload.status, *titles[payload.status], timestamp)
         conn.commit()
