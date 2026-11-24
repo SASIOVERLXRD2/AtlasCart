@@ -1,4 +1,8 @@
 import sys
+import base64
+import json
+import io
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -6,13 +10,30 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backend.app as app_module
 from backend.app import app
 from fastapi.testclient import TestClient
 
+PRODUCT_IMAGES = [f'https://example.com/product-{angle}.png' for angle in ('front', 'side', 'detail')]
+
 class CommerceApiTest(unittest.TestCase):
+    def ask_support(self, payload, headers=None):
+        email = self.client.get('/api/v1/auth/me', headers=headers or self.consumer_headers).json()['data']['email']
+        return self.client.post('/api/v1/store/agent/support', headers=headers or self.consumer_headers, json={'email': email, **payload})
+
+    def register_user(self, payload):
+        with patch.object(app_module.secrets, 'choice', side_effect=lambda seq: 'A' if isinstance(seq, str) else seq[0]):
+            challenge = self.client.get('/api/v1/auth/captcha')
+        self.assertEqual(challenge.status_code, 200)
+        return self.client.post('/api/v1/auth/register', json={
+            **payload, 'captcha_id': challenge.json()['data']['captcha_id'], 'captcha_code': 'aaaaaa'})
+
     def setUp(self):
+        telemetry_env = patch.dict(os.environ, {"LANGFUSE_TRACING_ENABLED": "false"})
+        telemetry_env.start()
+        self.addCleanup(telemetry_env.stop)
         # 即使开发者已填写真实 key，回归测试也不消耗外部服务额度。
         for name in ('qwen_chat', 'amap_geocode'):
             mock = patch.object(app_module, name, return_value=None)
@@ -38,11 +59,11 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(self.client.get('/api/v1/merchant/dashboard', headers={'Authorization':''}).status_code, 401)
         self.assertEqual(self.client.post('/api/v1/store/orders', headers={'Authorization':''}, json={'region':'CN','items':[],'customer_name':'未登录','address':'上海市浦东新区1号','email':'demo@example.com'}).status_code, 401)
         self.assertEqual(self.client.get('/api/v1/merchant/dashboard', headers=self.consumer_headers).status_code, 403)
-        registered = self.client.post('/api/v1/auth/register', json={'email':'new-user@example.com','password':'newpass123','display_name':'新用户'})
+        registered = self.register_user({'email':'new-user@example.com','password':'newpass123','display_name':'新用户'})
         self.assertEqual(registered.status_code, 200)
         token = registered.json()['data']['token']; headers={'Authorization':f'Bearer {token}'}
         self.assertEqual(self.client.get('/api/v1/auth/me', headers=headers).json()['data']['email'], 'new-user@example.com')
-        self.assertEqual(self.client.post('/api/v1/auth/register', json={'email':'new-user@example.com','password':'newpass123','display_name':'重复用户'}).status_code, 409)
+        self.assertEqual(self.register_user({'email':'new-user@example.com','password':'newpass123','display_name':'重复用户'}).status_code, 409)
         self.assertEqual(self.client.post('/api/v1/auth/logout', headers=headers).status_code, 200)
         self.assertEqual(self.client.get('/api/v1/auth/me', headers=headers).status_code, 401)
     def test_region_catalog_and_quote(self):
@@ -52,13 +73,76 @@ class CommerceApiTest(unittest.TestCase):
         quote = self.client.post('/api/v1/store/cart/preview', json={'region':'JP','items':[{'product_id':product['id'],'quantity':1}]})
         self.assertEqual(quote.status_code, 200)
         self.assertGreater(quote.json()['data']['total'], quote.json()['data']['subtotal'])
+
+    def test_registration_requires_single_use_captcha(self):
+        payload = {'email':'captcha@example.com', 'password':'captchapass123', 'display_name':'验证码用户'}
+        self.assertEqual(self.client.post('/api/v1/auth/register', json=payload).status_code, 422)
+        with patch.object(app_module.secrets, 'choice', side_effect=lambda seq: 'A' if isinstance(seq, str) else seq[0]):
+            challenge = self.client.get('/api/v1/auth/captcha').json()['data']
+        self.assertEqual(set(challenge), {'captcha_id','image','expires_at'})
+        self.assertTrue(base64.b64decode(challenge['image'].split(',')[1]).startswith(b'\x89PNG'))
+        submitted = {**payload, 'captcha_id':challenge['captcha_id'], 'captcha_code':'WRONG'}
+        self.assertEqual(self.client.post('/api/v1/auth/register', json=submitted).status_code, 422)
+        submitted['captcha_code'] = 'AAAAAA'
+        self.assertEqual(self.client.post('/api/v1/auth/register', json=submitted).status_code, 422)
+        conn = app_module.db()
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM users WHERE email=?', (payload['email'],)).fetchone()[0], 0)
+        conn.close()
+        with patch.object(app_module.secrets, 'choice', side_effect=lambda seq: 'A' if isinstance(seq, str) else seq[0]):
+            submitted['captcha_id'] = self.client.get('/api/v1/auth/captcha').json()['data']['captcha_id']
+        self.assertEqual(self.client.post('/api/v1/auth/register', json=submitted).status_code, 200)
+        submitted['email'] = 'captcha-replay@example.com'
+        self.assertEqual(self.client.post('/api/v1/auth/register', json=submitted).status_code, 422)
+
+    def test_captcha_expiry_client_binding_and_rate_limit(self):
+        with patch.object(app_module.secrets, 'choice', side_effect=lambda seq: 'A' if isinstance(seq, str) else seq[0]):
+            challenge = self.client.get('/api/v1/auth/captcha').json()['data']
+        payload = {'email':'expired@example.com', 'password':'captchapass123', 'display_name':'过期验证码',
+                   'captcha_id':challenge['captcha_id'], 'captcha_code':'AAAAAA'}
+        conn = app_module.db()
+        conn.execute("UPDATE registration_captchas SET expires_at=?", ((datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat(),))
+        conn.commit();conn.close()
+        self.assertEqual(self.client.post('/api/v1/auth/register', json=payload).status_code, 422)
+        with patch.object(app_module.secrets, 'choice', side_effect=lambda seq: 'A' if isinstance(seq, str) else seq[0]):
+            payload['captcha_id'] = self.client.get('/api/v1/auth/captcha').json()['data']['captcha_id']
+        conn = app_module.db();conn.execute("UPDATE registration_captchas SET client='other-client' WHERE id=?", (payload['captcha_id'],))
+        conn.commit();conn.close()
+        self.assertEqual(self.client.post('/api/v1/auth/register', json=payload).status_code, 422)
+        conn = app_module.db();conn.execute("UPDATE registration_captchas SET client='testclient' WHERE id=?", (payload['captcha_id'],))
+        conn.commit();conn.close()
+        for _ in range(8):
+            self.assertEqual(self.client.get('/api/v1/auth/captcha').status_code, 200)
+        limited = self.client.get('/api/v1/auth/captcha')
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers['Retry-After'], '60')
+
+    def test_concurrent_registration_cannot_reuse_captcha(self):
+        with patch.object(app_module.secrets, 'choice', side_effect=lambda seq: 'A' if isinstance(seq, str) else seq[0]):
+            captcha_id = self.client.get('/api/v1/auth/captcha').json()['data']['captcha_id']
+        barrier = Barrier(2)
+        def submit(index):
+            barrier.wait()
+            return self.client.post('/api/v1/auth/register', json={
+                'email':f'captcha-race-{index}@example.com', 'password':'captchapass123',
+                'display_name':'并发用户', 'captcha_id':captcha_id, 'captcha_code':'AAAAAA'}).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(submit, range(2))), [200,422])
     def test_order_lifecycle_and_inventory(self):
         product = self.client.get('/api/v1/store/products').json()['data'][0]; before = product['stock']
         payload={'region':'CN','items':[{'product_id':product['id'],'quantity':2}],'customer_name':'测试用户','address':'上海市浦东新区1号','email':'demo@example.com'}
         created=self.client.post('/api/v1/store/orders',json=payload); self.assertEqual(created.status_code,200)
         order=created.json()['data']; self.assertEqual(order['status'],'PAID')
         after=self.client.get(f"/api/v1/store/products/{product['id']}").json()['data']['stock']; self.assertEqual(after,before-2)
-        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status",json={'status':'SHIPPED'},headers=self.merchant_headers).status_code,200)
+        missing = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status",json={'status':'SHIPPED','carrier':'顺丰国际'},headers=self.merchant_headers)
+        self.assertEqual(missing.status_code,422)
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status",json={'status':'SHIPPED','carrier':'顺丰国际','tracking_number':'SF0001'},headers=self.merchant_headers).status_code,200)
+        detail = self.client.get(f"/api/v1/merchant/orders/{order['id']}",headers=self.merchant_headers).json()['data']
+        self.assertEqual((detail['shipment']['carrier'], detail['shipment']['tracking_number']), ('顺丰国际','SF0001'))
+        shipped_event = detail['timeline'][-1]
+        self.assertTrue(shipped_event['title'].startswith('已发货：'))
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment",json={'tracking_number':''},headers=self.merchant_headers).status_code,422)
+        edited = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment-events/{shipped_event['id']}",json={'location':'上海浦东揽收点','detail':'已揽收'},headers=self.merchant_headers)
+        self.assertEqual(edited.status_code,200); self.assertEqual(edited.json()['data']['title'],'已发货：上海浦东揽收点')
         self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status",json={'status':'COMPLETED'},headers=self.merchant_headers).status_code,200)
         self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status",json={'status':'PAID'},headers=self.merchant_headers).status_code,409)
 
@@ -80,6 +164,127 @@ class CommerceApiTest(unittest.TestCase):
         dashboard=self.client.get('/api/v1/merchant/dashboard', headers=self.merchant_headers).json()['data']; self.assertGreaterEqual(dashboard['products'],6)
         analytics=self.client.get('/api/v1/merchant/analytics/overview', headers=self.merchant_headers).json()['data']; self.assertEqual(len(analytics['regions']),3)
 
+    def test_long_term_agent_conversation_is_persistent_and_private(self):
+        first = self.client.post('/api/v1/store/agent/chat', headers=self.consumer_headers,
+            json={'message': '我想买旅行背包', 'region': 'CN'}).json()['data']
+        self.assertTrue(first['conversation_id'])
+        second = self.client.post('/api/v1/store/agent/chat', headers=self.consumer_headers,
+            json={'message': '预算 500 元，优先轻量', 'region': 'CN', 'conversation_id': first['conversation_id']}).json()['data']
+        self.assertEqual(second['conversation_id'], first['conversation_id'])
+        conversations = self.client.get('/api/v1/store/agent/conversations', headers=self.consumer_headers).json()['data']
+        self.assertEqual(conversations[0]['message_count'], 4)
+        detail = self.client.get(f"/api/v1/store/agent/conversations/{first['conversation_id']}", headers=self.consumer_headers).json()['data']
+        self.assertEqual([message['role'] for message in detail['messages']], ['user', 'assistant', 'user', 'assistant'])
+        other = self.register_user({'email':'memory-other@example.com','password':'memorypass123','display_name':'另一用户'}).json()['data']
+        other_headers = {'Authorization': f"Bearer {other['token']}"}
+        self.assertEqual(self.client.get(f"/api/v1/store/agent/conversations/{first['conversation_id']}", headers=other_headers).status_code, 404)
+
+    def test_long_term_context_is_injected_into_real_llm_branch(self):
+        with patch.object(app_module, 'qwen_chat', return_value='已记住你的预算。') as mocked:
+            first = self.client.post('/api/v1/store/agent/chat', headers=self.consumer_headers,
+                json={'message': '我更关注轻量和便携', 'region': 'CN'}).json()['data']
+            self.client.post('/api/v1/store/agent/chat', headers=self.consumer_headers,
+                json={'message': '预算是 500 元', 'region': 'CN', 'conversation_id': first['conversation_id']})
+            messages = mocked.call_args[0][0]
+            self.assertTrue(any(item['content'] == '我更关注轻量和便携' for item in messages if item['role'] == 'user'))
+
+    def test_product_images_categories_and_merchant_shipment_checkpoints(self):
+        categories = self.client.get('/api/v1/catalog/categories').json()['data']
+        self.assertGreaterEqual(len(categories), 12)
+        image_bytes = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+        upload = self.client.post('/api/v1/merchant/media', headers=self.merchant_headers, content=image_bytes)
+        self.assertEqual(upload.status_code, 200)
+        image = upload.json()['data']['url']
+        self.assertEqual(self.client.get(image).status_code, 200)
+        created = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json={
+            'title': '可替换图片的旅行收纳包', 'description': '用于验证商品图片上传和商家后台替换能力的测试商品。',
+            'category': '箱包', 'price_cny': 9900, 'stock': 2, 'images': [image, *PRODUCT_IMAGES[1:]], 'status': 'ACTIVE'})
+        self.assertEqual(created.status_code, 200)
+        product = created.json()['data']
+        self.assertEqual(product['images'], [image, *PRODUCT_IMAGES[1:]])
+        self.assertEqual(product['image_origins'], ['merchant'] * 3)
+        marker = app_module.DB_PATH.parent / 'media' / (image.rsplit('/', 1)[-1] + '.ai.json')
+        marker.write_text('{"origin":"ai_generated"}')
+        marked = self.client.get(f"/api/v1/store/products/{product['id']}").json()['data']
+        self.assertEqual(marked['image_origins'], ['ai_generated', 'merchant', 'merchant'])
+        updated = self.client.patch(f"/api/v1/merchant/products/{product['id']}", headers=self.merchant_headers,
+            json={'expected_version': product['version'], 'images': PRODUCT_IMAGES})
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json()['data']['images'], PRODUCT_IMAGES)
+        self.assertEqual(updated.json()['data']['image_origins'], ['merchant'] * 3)
+        order = self.client.post('/api/v1/store/orders', headers=self.consumer_headers, json={
+            'region':'CN','items':[{'product_id':product['id'],'quantity':1}], 'customer_name':'物流测试',
+            'address':'上海市浦东新区1号','email':'demo@example.com'}).json()['data']
+        merchant_orders = self.client.get('/api/v1/merchant/orders', headers=self.merchant_headers)
+        self.assertEqual(merchant_orders.status_code, 200)
+        listed = next(item for item in merchant_orders.json()['data'] if item['id'] == order['id'])
+        self.assertEqual(listed['shipment'], {'carrier': '', 'tracking_number': '', 'updated_at': None})
+        detail = self.client.get(f"/api/v1/merchant/orders/{order['id']}", headers=self.merchant_headers)
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()['data']['timeline'][0]['status'], 'PAID')
+        updated_shipment = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment", headers=self.merchant_headers,
+            json={'carrier':'顺丰国际','tracking_number':'SF123456'})
+        self.assertEqual(updated_shipment.status_code, 200)
+        self.assertEqual(updated_shipment.json()['data']['tracking_number'], 'SF123456')
+        partial = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment", headers=self.merchant_headers,
+            json={'carrier':'顺丰国际（更新）'})
+        self.assertEqual(partial.status_code, 200)
+        self.assertEqual(partial.json()['data']['tracking_number'], 'SF123456')
+        self.assertEqual(self.client.get(f"/api/v1/merchant/orders/{order['id']}", headers=self.merchant_headers).json()['data']['shipment']['carrier'], '顺丰国际（更新）')
+        self.assertEqual(self.client.get(f"/api/v1/store/orders/{order['id']}/timeline", headers=self.consumer_headers).json()['meta']['shipment']['tracking_number'], 'SF123456')
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment", headers=self.consumer_headers,
+            json={'carrier':'越权承运商'}).status_code, 403)
+        checkpoint = self.client.post(f"/api/v1/merchant/orders/{order['id']}/shipment-events", headers=self.merchant_headers,
+            json={'status':'SHIPPED','location':'东京分拨中心','detail':'商家确认已到达日本分拨中心'})
+        self.assertEqual(checkpoint.status_code, 200)
+        timeline = self.client.get(f"/api/v1/store/orders/{order['id']}/timeline", headers=self.consumer_headers).json()['data']
+        self.assertIn('东京分拨中心', timeline[-1]['title'])
+        delivered = self.client.post(f"/api/v1/merchant/orders/{order['id']}/shipment-events", headers=self.merchant_headers,
+            json={'status':'COMPLETED','location':'收货地址'})
+        self.assertEqual(delivered.status_code, 200)
+        self.assertEqual(self.client.post(f"/api/v1/merchant/orders/{order['id']}/shipment-events", headers=self.merchant_headers,
+            json={'status':'SHIPPED','location':'不应继续'}).status_code, 409)
+
+    def test_merchant_can_edit_shipment_location_and_time_until_delivery(self):
+        product = self.client.get('/api/v1/store/products').json()['data'][0]
+        order = self.client.post('/api/v1/store/orders', headers=self.consumer_headers, json={
+            'region':'CN','items':[{'product_id':product['id'],'quantity':1}], 'customer_name':'节点编辑测试',
+            'address':'上海市浦东新区1号','email':'demo@example.com'}).json()['data']
+        paid_at = datetime.fromisoformat(self.client.get(f"/api/v1/store/orders/{order['id']}/timeline", headers=self.consumer_headers).json()['data'][0]['created_at'])
+        first_at = (paid_at + timedelta(minutes=10)).isoformat()
+        self.assertEqual(self.client.post(f"/api/v1/merchant/orders/{order['id']}/shipment-events", headers=self.merchant_headers,
+            json={'status':'SHIPPED','location':'上海分拨中心','occurred_at':first_at}).status_code, 422)
+        self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment", headers=self.merchant_headers,
+            json={'carrier':'EMS 国际','tracking_number':'EA123456789CN'})
+        second_at = (paid_at + timedelta(minutes=20)).isoformat()
+        first = self.client.post(f"/api/v1/merchant/orders/{order['id']}/shipment-events", headers=self.merchant_headers,
+            json={'status':'SHIPPED','location':'上海分拨中心','occurred_at':first_at})
+        second = self.client.post(f"/api/v1/merchant/orders/{order['id']}/shipment-events", headers=self.merchant_headers,
+            json={'status':'SHIPPED','location':'东京分拨中心','occurred_at':second_at})
+        self.assertEqual(first.status_code, 200); self.assertEqual(second.status_code, 200)
+        first_id, second_id = first.json()['data']['id'], second.json()['data']['id']
+        moved = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment-events/{first_id}", headers=self.merchant_headers,
+            json={'location':'上海国际转运中心','occurred_at':(paid_at + timedelta(minutes=15)).isoformat()})
+        self.assertEqual(moved.status_code, 200)
+        self.assertEqual(moved.json()['data']['location'], '上海国际转运中心')
+        out_of_order = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment-events/{second_id}", headers=self.merchant_headers,
+            json={'occurred_at':(paid_at + timedelta(minutes=15)).isoformat()})
+        self.assertEqual(out_of_order.status_code, 409)
+        relabeled = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment-events/{second_id}", headers=self.merchant_headers,
+            json={'location':'大阪分拨中心','detail':'改派大阪'})
+        self.assertEqual(relabeled.status_code, 200)
+        self.assertEqual(relabeled.json()['data']['title'], '已到达：大阪分拨中心')
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment-events/{first_id}", headers=self.merchant_headers,
+            json={'detail':'第二次修改仍允许'}).status_code, 200)
+        delivered = self.client.post(f"/api/v1/merchant/orders/{order['id']}/shipment-events", headers=self.merchant_headers,
+            json={'status':'COMPLETED','location':'收货地址','occurred_at':(paid_at + timedelta(minutes=30)).isoformat()})
+        self.assertEqual(delivered.status_code, 200)
+        locked = self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment-events/{first_id}", headers=self.merchant_headers,
+            json={'location':'不应修改'})
+        self.assertEqual(locked.status_code, 409)
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment", headers=self.merchant_headers,
+            json={'carrier':'不应修改'}).status_code, 409)
+
     def test_recommendation_support_timeline_and_return(self):
         product = self.client.get('/api/v1/store/products').json()['data'][0]
         self.assertEqual(self.client.post('/api/v1/store/events', json={'event_type':'cart_add','product_id':product['id'],'region':'CN'}).status_code, 200)
@@ -96,11 +301,13 @@ class CommerceApiTest(unittest.TestCase):
 
     def test_agent_and_listing_review_flow(self):
         agent=self.client.post('/api/v1/store/agent/chat',json={'message':'日本短途旅行背包','region':'JP','language':'ja'}); self.assertEqual(agent.status_code,200); self.assertGreater(len(agent.json()['data']['products']),0)
-        draft=self.client.post('/api/v1/merchant/listing-drafts/generate',json={'title':'测试新品','description':'这是一个用于验证上架审核链路的跨境商品描述。','price_cny':1000,'stock':3},headers=self.merchant_headers); self.assertEqual(draft.status_code,200)
+        draft=self.client.post('/api/v1/merchant/listing-drafts/generate',json={'title':'测试新品','description':'这是一个用于验证上架审核链路的跨境商品描述。','price_cny':1000,'stock':3,'images':PRODUCT_IMAGES},headers=self.merchant_headers); self.assertEqual(draft.status_code,200)
+        second=self.client.post('/api/v1/merchant/listing-drafts/generate',json={'title':'第二个测试新品','description':'这是第二个用于验证多个草稿可以并存的商品描述。','price_cny':1200,'stock':4,'images':PRODUCT_IMAGES},headers=self.merchant_headers); self.assertEqual(second.status_code,200)
+        drafts=self.client.get('/api/v1/merchant/listing-drafts',headers=self.merchant_headers); self.assertEqual(drafts.status_code,200); self.assertEqual({item['id'] for item in drafts.json()['data']},{draft.json()['data']['id'],second.json()['data']['id']})
         draft_id=draft.json()['data']['id']; self.assertEqual(self.client.post(f'/api/v1/merchant/listing-drafts/{draft_id}/approve',headers=self.merchant_headers).status_code,200); self.assertEqual(self.client.post(f'/api/v1/merchant/listing-drafts/{draft_id}/approve',headers=self.merchant_headers).status_code,409)
 
     def test_qwen_branch_listing_autofill_and_amap_map_contract(self):
-        with patch.object(app_module, 'qwen_chat', return_value='{"description":"适合城市出行的测试新品详情。","en":"Test New Product","ja":"テスト新商品","tags":["便携"]}'):
+        with patch.object(app_module, 'qwen_chat', return_value='{"description":"适合城市出行的测试新品详情。","en":"Test New Product","ja":"テスト新商品","description_translations":{"en":"A new product for city trips.","ja":"都市へのお出かけに適したテスト商品です。"},"tags":["便携"]}'):
             fuzzy = self.client.post('/api/v1/store/agent/chat', json={'message':'我想买点东西，但还没想好','region':'CN'}).json()['data']
             self.assertEqual(fuzzy['strategy'], 'qwen')
             draft = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
@@ -113,13 +320,440 @@ class CommerceApiTest(unittest.TestCase):
             'customer_name':'地图用户','address':'上海市浦东新区世纪大道1号','email':'demo@example.com'}).json()['data']
         map_response = self.client.get(f'/api/v1/store/orders/{order["id"]}/map').json()['data']
         self.assertEqual(map_response['origin']['address'], '上海市浦东新区世纪大道1号')
-        self.assertEqual(len(map_response['polyline']), 3)
+        self.assertEqual(len(map_response['polyline']), 1)
+        self.assertIsNone(map_response['destination']['location'])
+
+    def test_description_localization_survives_edit_draft_and_publication(self):
+        for lang in ("en", "ja"):
+            products = self.client.get(f'/api/v1/store/products?lang={lang}').json()['data']
+            self.assertEqual(len(products), 54)
+            self.assertTrue(all(product['description'] == product['description_translations'][lang] for product in products))
+        generated = {
+            "description": "用于验证完整三语发布链路的便携商品。",
+            "en": "Portable test item", "ja": "携帯テスト商品",
+            "description_translations": {"en": "A portable item for testing the complete publication flow.", "ja": "多言語の公開手順を検証するための携帯商品です。"},
+            "tags": ["便携"],
+        }
+        with patch.object(app_module, 'qwen_chat', return_value=json.dumps(generated)):
+            response = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
+                                        json={"title": "三语验证商品", "price_cny": 1000, "stock": 5, "images": PRODUCT_IMAGES})
+        self.assertEqual(response.status_code, 200, response.text)
+        draft = response.json()['data']
+        restored = self.client.get('/api/v1/merchant/listing-drafts', headers=self.merchant_headers).json()['data'][0]
+        self.assertEqual(restored['description_translations'], generated['description_translations'])
+        self.assertEqual(restored['tags'], ['便携'])
+        self.assertEqual(restored['generation_source'], 'qwen')
+        copy = {key: draft[key] for key in ("description", "translations", "description_translations")}
+        copy['description_translations']['en'] = "Merchant-reviewed English description before publication."
+        self.assertEqual(self.client.post(f'/api/v1/merchant/listing-drafts/{draft["id"]}/approve', headers=self.merchant_headers, json=copy).status_code, 200)
+        product = self.client.get('/api/v1/store/products?lang=en').json()['data'][0]
+        self.assertEqual(product['description'], copy['description_translations']['en'])
+        self.assertEqual(product['tags'], ['便携'])
+        edited = self.client.patch(f'/api/v1/merchant/products/{product["id"]}', headers=self.merchant_headers,
+                                  json={"expected_version": product['version'], "description_translations": {"en": "Updated English description for the live product.", "ja": "公開商品の日本語説明を確認して更新しました。"}})
+        self.assertEqual(edited.status_code, 200, edited.text)
+        localized = self.client.get(f'/api/v1/store/products/{product["id"]}?lang=ja').json()['data']
+        self.assertEqual(localized['description'], "公開商品の日本語説明を確認して更新しました。")
+        app_module.init_db()
+        self.assertEqual(self.client.get(f'/api/v1/store/products/{product["id"]}?lang=ja').json()['data']['description'], localized['description'])
+        invalid = self.client.patch(f'/api/v1/merchant/products/{product["id"]}', headers=self.merchant_headers,
+                                   json={"expected_version": edited.json()['data']['version'], "description_translations": {"en": "short"}})
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(self.client.post(f'/api/v1/merchant/listing-drafts/{draft["id"]}/approve', headers=self.merchant_headers, json=copy).status_code, 409)
+
+    def test_model_usage_actual_http_response_and_run_detail_permissions(self):
+        import backend.integrations as integrations
+        payload = {"model": "qwen-test", "choices": [{"message": {"content": '{"product_ids":[]}'}}],
+                   "usage": {"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168}}
+        with patch.object(integrations, 'QWEN_API_KEY', 'test-key'), \
+             patch.object(integrations, 'urlopen', side_effect=lambda *args, **kwargs: io.BytesIO(json.dumps(payload).encode())), \
+             patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
+            result = self.client.post('/api/v1/store/agent/chat', json={'message': '还没确定想买哪种东西'}).json()['data']
+        detail = self.client.get(f'/api/v1/merchant/agent-runs/{result["run_id"]}', headers=self.merchant_headers)
+        self.assertEqual(detail.status_code, 200)
+        data = detail.json()['data']
+        self.assertEqual(data['usage'], {**payload['usage'], "model": "qwen-test", "source": "provider"})
+        self.assertFalse(data['content_visible'])
+        self.assertNotIn('input_text', data)
+        self.assertNotIn('output_text', data)
+        self.assertEqual(self.client.get(f'/api/v1/merchant/agent-runs/{result["run_id"]}', headers=self.consumer_headers).status_code, 403)
+        self.assertEqual(self.client.get('/api/v1/merchant/agent-runs/missing', headers=self.merchant_headers).status_code, 404)
+        rows = self.client.get('/api/v1/merchant/agent-runs', headers=self.merchant_headers).json()['data']
+        self.assertEqual(next(row for row in rows if row['id'] == result['run_id'])['usage']['total_tokens'], 168)
+        rule = self.client.post('/api/v1/store/agent/chat', json={'message': '旅行背包'}).json()['data']
+        self.assertEqual(self.client.get(f'/api/v1/merchant/agent-runs/{rule["run_id"]}', headers=self.merchant_headers).json()['data']['usage']['total_tokens'], 0)
+        with patch.object(integrations, 'QWEN_API_KEY', 'test-key'), \
+             patch.object(integrations, 'urlopen', side_effect=OSError('offline')), \
+             patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
+            fallback = self.client.post('/api/v1/store/agent/chat', json={'message': '还没确定想买哪种东西'}, headers=self.merchant_headers).json()['data']
+        fallback_detail = self.client.get(f'/api/v1/merchant/agent-runs/{fallback["run_id"]}', headers=self.merchant_headers).json()['data']
+        self.assertIsNone(fallback_detail['usage']['total_tokens'])
+        self.assertEqual(fallback_detail['usage']['source'], 'unavailable')
+        self.assertTrue(fallback_detail['content_visible'])
+        self.assertEqual(fallback_detail['input_text'], '还没确定想买哪种东西')
+        for reported in (None, {"prompt_tokens": 9}):
+            response = {**payload, "usage": reported}
+            usage = {}
+            with patch.object(integrations, 'QWEN_API_KEY', 'test-key'), \
+                 patch.object(integrations, 'urlopen', side_effect=lambda *args, **kwargs: io.BytesIO(json.dumps(response).encode())):
+                integrations.qwen_chat([{"role": "user", "content": "test"}], usage=usage)
+            self.assertIsNone(usage['total_tokens'])
+            self.assertEqual(usage['source'], 'unreported')
+
+    def test_incomplete_model_copy_and_legacy_usage_are_not_fabricated(self):
+        with patch.object(app_module, 'qwen_chat', return_value='{"description":"测试商品描述内容，缺少完整的翻译。","en":"Title only"}'):
+            draft = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
+                                     json={"title": "未完成翻译商品", "description": "人工资料包含具体规格，需要真实翻译后才能使用。", "price_cny": 1000, "stock": 5}).json()['data']
+        self.assertEqual(draft['generation_source'], 'local_fallback')
+        self.assertEqual(draft['description_translations'], {})
+        with patch.object(app_module, 'qwen_chat', return_value='{"description":null,"en":42,"ja":[],"description_translations":null}'):
+            malformed = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
+                                         json={"title": "类型错误模型输出", "price_cny": 1000, "stock": 5})
+        self.assertEqual(malformed.status_code, 200)
+        self.assertEqual(malformed.json()['data']['generation_source'], 'local_fallback')
+        conn = app_module.db()
+        conn.execute("UPDATE agent_runs SET usage=NULL")
+        conn.commit(); conn.close()
+        app_module.init_db()
+        rows = self.client.get('/api/v1/merchant/agent-runs', headers=self.merchant_headers).json()['data']
+        self.assertTrue(rows)
+        self.assertIsNone(rows[0]['usage'])
+        # Unknown merchant copy must not be overwritten by the seed translation pass.
+        conn = app_module.db()
+        conn.execute("UPDATE products SET description=?,description_translations='{}' WHERE id=1", ("商家自行编写的最新真实商品说明。",))
+        conn.commit(); conn.close()
+        app_module.init_db()
+        product = self.client.get('/api/v1/store/products/1?lang=en').json()['data']
+        self.assertEqual(product['description_zh'], "商家自行编写的最新真实商品说明。")
+        self.assertIn('not available yet', product['description'])
+
+    def test_support_respects_market_language_without_model_calls(self):
+        with patch.object(app_module, 'qwen_chat', side_effect=AssertionError('Support must not use a model')):
+            english = self.ask_support({'message': 'Request a return', 'region': 'US', 'language': 'en'}).json()['data']
+            japanese = self.ask_support({'message': '返品したい', 'region': 'JP', 'language': 'ja'}).json()['data']
+        self.assertIn('order ID', english['message'])
+        self.assertIn('注文番号', japanese['message'])
+        self.assertEqual(english['products'], [])
+        self.assertEqual(japanese['products'], [])
+
+    def test_guide_retrieval_tracks_subject_and_rejects_untrusted_model_ids(self):
+        headphone = self.client.post('/api/v1/store/agent/chat', json={'message': '通勤降噪耳机', 'region': 'CN'}).json()['data']
+        self.assertTrue(headphone['products'])
+        self.assertTrue(all('耳机' in product['title'] for product in headphone['products']))
+        coffee = self.client.post('/api/v1/store/agent/chat', json={'message': '户外咖啡滤杯', 'region': 'CN'}).json()['data']
+        self.assertTrue(coffee['products'])
+        self.assertTrue(all('咖啡' in product['title'] for product in coffee['products']))
+        colloquial = self.client.post('/api/v1/store/agent/chat', json={'message': '我想买个包', 'region': 'CN'}).json()['data']
+        self.assertTrue(colloquial['products'])
+        self.assertTrue(all('包' in product['title'] for product in colloquial['products']))
+        with patch.object(app_module, 'qwen_chat', return_value='{"message":"已找到","product_ids":[999999,true]}'):
+            model_result = self.client.post('/api/v1/store/agent/chat', json={'message': '想找一个冷门商品', 'region': 'CN'}).json()['data']
+        self.assertEqual(model_result['products'], [])
+        self.assertEqual(model_result['retrieval_source'], 'clarification')
+        self.assertNotIn('已找到', model_result['message'])
+
+    def test_guide_uses_dynamic_catalog_followup_budget_and_stock(self):
+        created = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers,
+            json={'title': '便携观星望远镜', 'description': '适合户外观星的便携望远镜，可用于观察星空。',
+                  'category': '运动户外', 'price_cny': 19900,
+                  'stock': 3, 'status': 'ACTIVE', 'images': PRODUCT_IMAGES, 'tags': ['观星'],
+                  'translations': {'en': 'Stargazing Telescope', 'ja': '星空観測望遠鏡'}})
+        self.assertEqual(created.status_code, 200)
+        pid = created.json()['data']['id']
+        first = self.client.post('/api/v1/store/agent/chat', json={'message': '我想买观星望远镜'}).json()['data']
+        self.assertEqual([p['id'] for p in first['products']], [pid])
+        followup = self.client.post('/api/v1/store/agent/chat',
+            json={'message': '预算100元以内', 'conversation_id': first['conversation_id']}).json()['data']
+        self.assertEqual(followup['retrieval_source'], 'conversation_context')
+        self.assertEqual(followup['products'], [])
+        switched = self.client.post('/api/v1/store/agent/chat',
+            json={'message': '不要望远镜，改买园艺浇水壶', 'conversation_id': first['conversation_id']}).json()['data']
+        self.assertEqual([p['title'] for p in switched['products']], ['园艺浇水壶'])
+        for region, language, message, currency in (
+                ('US', 'en', 'Stargazing Telescope', 'USD'), ('JP', 'ja', '星空観測望遠鏡', 'JPY')):
+            result = self.client.post('/api/v1/store/agent/chat',
+                json={'message': message, 'region': region, 'language': language}).json()['data']
+            self.assertEqual([p['id'] for p in result['products']], [pid])
+            self.assertEqual(result['products'][0]['currency'], currency)
+        conn = app_module.db()
+        conn.execute('UPDATE products SET stock=0 WHERE id=?', (pid,))
+        conn.commit(); conn.close()
+        result = self.client.post('/api/v1/store/agent/chat', json={'message': '观星望远镜'}).json()['data']
+        self.assertEqual(result['products'], [])
+        self.assertEqual(result['strategy'], 'direct')
+
+    def test_guide_model_catalog_filters_ids_and_clarifies_without_matches(self):
+        conn = app_module.db()
+        conn.execute("UPDATE products SET stock=0 WHERE id=1")
+        conn.execute("UPDATE products SET status='DRAFT' WHERE id=2")
+        conn.execute("UPDATE products SET status='DELETED' WHERE id=3")
+        conn.commit(); conn.close()
+        with patch.object(app_module, 'qwen_chat',
+                return_value='{"message":"建议选择园艺浇水壶","url":"https://unverified.example/product","product_ids":[54,54,999,1,2,3,true,"54"]}') as mocked:
+            result = self.client.post('/api/v1/store/agent/chat', json={'message': '阳台植物口渴了怎么办'}).json()['data']
+            self.assertEqual([p['id'] for p in result['products']], [54])
+            self.assertEqual(result['products'][0]['url'], '/#product/54')
+            self.assertEqual(result['retrieval_source'], 'model_catalog')
+            self.assertIn('园艺浇水壶', mocked.call_args[0][0][-1]['content'])
+        followup = self.client.post('/api/v1/store/agent/chat',
+            json={'message': '这款多少钱', 'conversation_id': result['conversation_id']}).json()['data']
+        self.assertEqual([p['id'] for p in followup['products']], [54])
+        self.assertEqual(followup['retrieval_source'], 'conversation_context')
+        with patch.object(app_module, 'qwen_chat', return_value='建议选择园艺浇水壶。'):
+            plain = self.client.post('/api/v1/store/agent/chat', json={'message': '阳台植物口渴了怎么办'}).json()['data']
+            self.assertEqual([p['id'] for p in plain['products']], [54])
+        empty = self.client.post('/api/v1/store/agent/chat', json={'message': '我还没有想好买什么'}).json()['data']
+        self.assertEqual(empty['products'], [])
+        self.assertEqual(empty['retrieval_source'], 'clarification')
+
+    def test_guide_product_links_restore_current_catalog_and_omit_unpublished_products(self):
+        result = self.client.post('/api/v1/store/agent/chat', json={'message': '轻量防水旅行背包'}).json()['data']
+        self.assertEqual([p['id'] for p in result['products']], [1])
+        self.assertEqual(result['products'][0]['url'], '/#product/1')
+        cid = result['conversation_id']
+        response = self.client.get(f'/api/v1/store/agent/conversations/{cid}?region=US&lang=en')
+        self.assertEqual(response.status_code, 200)
+        messages = response.json()['data']['messages']
+        self.assertEqual(messages[0]['products'], [])
+        linked_product = messages[-1]['products'][0]
+        self.assertEqual(linked_product['url'], '/#product/1')
+        self.assertEqual(linked_product['currency'], 'USD')
+        self.assertEqual(linked_product, self.client.get('/api/v1/store/products/1?region=US&lang=en').json()['data'])
+        saved = self.client.patch('/api/v1/merchant/products/1', headers=self.merchant_headers,
+            json={'expected_version': linked_product['version'], 'price_cny': 32900}).json()['data']
+        refreshed = self.client.get(f'/api/v1/store/agent/conversations/{cid}').json()['data']['messages'][-1]
+        self.assertEqual(refreshed['products'][0]['price'], 32900)
+        self.assertEqual(self.client.patch('/api/v1/merchant/products/1/status', headers=self.merchant_headers,
+            json={'expected_version': saved['version'], 'status': 'DRAFT'}).status_code, 200)
+        unavailable = self.client.get(f'/api/v1/store/agent/conversations/{cid}').json()['data']['messages'][-1]
+        self.assertEqual(unavailable['products'], [])
+        self.assertEqual(unavailable['metadata']['products'], [1])
+        self.assertEqual(self.client.get('/api/v1/store/products/1').status_code, 404)
+        self.assertEqual(self.client.get(f'/api/v1/store/agent/conversations/{cid}?region=INVALID').status_code, 400)
+        support = self.ask_support({'message': '我要退货'}).json()['data']
+        support_messages = self.client.get(f'/api/v1/store/agent/conversations/{support["conversation_id"]}').json()['data']['messages']
+        self.assertTrue(all(message['products'] == [] for message in support_messages))
+
+    def test_screenshot_support_sequence_never_retrieves_products(self):
+        first = self.ask_support({'message': '我要退货'}).json()['data']
+        cid = first['conversation_id']
+        with patch.object(app_module, 'list_products', side_effect=AssertionError('客服不应读取商品目录')), \
+             patch.object(app_module, 'qwen_chat', side_effect=AssertionError('明确客服意图不应调用导购模型')):
+            for text, intent in [('999999999999这个是订单号', 'return'), ('我想要退款', 'refund'), ('我要退货', 'return'), ('买了不合适', 'return'), ('不想买了', 'return'), ('继续', 'return')]:
+                result = self.ask_support({'message': text, 'conversation_id': cid}).json()['data']
+                self.assertEqual(result['intent']['type'], intent)
+                self.assertEqual(result['intent']['order_id'], '999999999999')
+                self.assertEqual(result['products'], [])
+                self.assertIn('未找到编号', result['message'])
+                self.assertIn('位数须一致', result['message'])
+                self.assertNotIn('选到合适商品', result['message'])
+        detail = self.client.get(f'/api/v1/store/agent/conversations/{cid}').json()['data']
+        self.assertEqual(detail['messages'][-1]['metadata']['business_intent'], 'return')
+        self.assertEqual(detail['messages'][-1]['metadata']['order_id'], '999999999999')
+        conn = app_module.db()
+        self.assertEqual(conn.execute("SELECT agent_type FROM agent_runs WHERE id=?", (result['run_id'],)).fetchone()['agent_type'], 'customer_service')
+        conn.close()
+        self.assertEqual(self.client.post('/api/v1/store/agent/chat', json={'message': '买耳机', 'conversation_id': cid}).status_code, 409)
+        boundary = self.ask_support({'message': '不退款了，想买降噪耳机', 'conversation_id': cid}).json()['data']
+        self.assertEqual(boundary['products'], [])
+        self.assertIn('商品导购', boundary['message'])
+        switched = self.client.post('/api/v1/store/agent/chat', json={'message': '想买降噪耳机，预算100000元'}).json()['data']
+        self.assertEqual(switched['intent']['type'], 'shopping')
+        self.assertTrue(all('耳机' in p['title_zh'] for p in switched['products']))
+        self.assertTrue(switched['products'])
+
+    def test_support_entry_points_share_owned_order_and_persistent_context(self):
+        order = self.client.post('/api/v1/store/orders', json={
+            'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': '客服回归',
+            'address': '上海市浦东新区1号', 'email': 'demo@example.com'}).json()['data']
+        support = self.client.post('/api/v1/store/agent/support', json={
+            'message': '我的包裹到哪里了？', 'email': 'demo@example.com', 'order_id': order['id']}).json()['data']
+        self.assertIn('已付款', support['message'])
+        cid = support['conversation_id']
+        result = self.ask_support({
+            'message': '我想要退款', 'conversation_id': cid}).json()['data']
+        self.assertIn(order['id'], result['message'])
+        self.assertIn('申请退货', result['message'])
+        self.assertEqual(result['products'], [])
+        # Chat only reads; it must not submit an application or refund.
+        self.assertEqual(self.client.get('/api/v1/store/returns').json()['data'], [])
+        self.assertEqual(self.client.get('/api/v1/store/orders').json()['data'][0]['status'], 'PAID')
+        other = self.register_user({'email': 'support-other@example.com', 'password': 'supportpass123', 'display_name': '其他消费者'}).json()['data']
+        other_headers = {'Authorization': 'Bearer ' + other['token']}
+        foreign = self.ask_support({'message': f"{order['id']} 我要退款"}, other_headers).json()['data']
+        missing = self.ask_support({'message': 'CB-0000-FFFFFF 我要退款'}, other_headers).json()['data']
+        self.assertEqual(foreign['sources'], [])
+        self.assertEqual(missing['sources'], [])
+        self.assertEqual(foreign['message'].replace(order['id'], 'ID'), missing['message'].replace('CB-0000-FFFFFF', 'ID'))
+        self.assertEqual(self.ask_support({'message': '我要退款', 'conversation_id': cid}, other_headers).status_code, 404)
+        self.assertEqual(self.client.post('/api/v1/store/agent/support', headers=other_headers,
+            json={'message': '退款', 'email': 'demo@example.com', 'order_id': order['id']}).status_code, 403)
+
+    def test_support_reports_return_lifecycle_and_reuses_eligibility_rules(self):
+        order = self.client.post('/api/v1/store/orders', json={
+            'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': '售后回归',
+            'address': '上海市浦东新区1号', 'email': 'demo@example.com'}).json()['data']
+        first = self.ask_support({'message': '我要退款'}).json()['data']
+        self.assertIn('请提供', first['message'])
+        cid = first['conversation_id']
+        def ask(text='现在进度呢'):
+            response = self.ask_support({'message': text, 'conversation_id': cid})
+            self.assertEqual(response.status_code, 200)
+            return response.json()['data']['message']
+        self.assertIn('申请退货', ask(order['id']))
+        ret = self.client.post(f"/api/v1/store/orders/{order['id']}/returns", json={'reason': '尺寸不合适', 'email': 'demo@example.com'}).json()['data']
+        self.assertIn('待商家审核', ask())
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/returns/{ret['id']}/review", headers=self.merchant_headers,
+            json={'decision': 'REJECTED', 'note': '请补充商品情况', 'expected_version': 1}).status_code, 200)
+        self.assertIn('请补充商品情况', ask())
+        ret = self.client.post(f"/api/v1/store/orders/{order['id']}/returns", json={'reason': '商品尺寸有误', 'email': 'demo@example.com'}).json()['data']
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/returns/{ret['id']}/review", headers=self.merchant_headers,
+            json={'decision': 'APPROVED', 'note': '情况属实通过', 'expected_version': 1}).status_code, 200)
+        self.assertIn('等待商家处理模拟退款', ask())
+        self.assertEqual(self.client.post(f"/api/v1/merchant/returns/{ret['id']}/refund", headers=self.merchant_headers,
+            json={'restock': True, 'note': '整单模拟退款', 'expected_version': 2}).status_code, 200)
+        self.assertIn('已完成模拟退款', ask())
+        records = self.client.get('/api/v1/store/returns').json()['data']
+        self.assertEqual(records[0]['id'], ret['id'])
+        self.assertEqual(records[0]['status'], 'REFUNDED')
+        # Expired completed orders use the very same rule as submission.
+        expired = self.client.post('/api/v1/store/orders', json={
+            'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': '超期售后回归',
+            'address': '上海市浦东新区1号', 'email': 'demo@example.com'}).json()['data']
+        conn = app_module.db()
+        conn.execute("UPDATE orders SET status='COMPLETED',updated_at=? WHERE id=?",
+            ((datetime.now(timezone.utc) - timedelta(days=8)).isoformat(), expired['id']))
+        conn.commit(); conn.close()
+        self.assertIn('超过签收后 7 天', ask(expired['id']))
+        self.assertEqual(self.client.post(f"/api/v1/store/orders/{expired['id']}/returns",
+            json={'reason': '商品尺寸有误', 'email': 'demo@example.com'}).status_code, 409)
+
+    def test_support_identity_and_task_boundaries(self):
+        for headers, status in (({'Authorization': ''}, 401), (self.merchant_headers, 403)):
+            response = self.client.post('/api/v1/store/agent/support', headers=headers,
+                json={'message': '背包退款，订单999999999999', 'email': 'demo@example.com'})
+            self.assertEqual(response.status_code, status)
+        first = self.ask_support({'message': '我要退货'}).json()['data']
+        cid = first['conversation_id']
+        self.assertEqual(self.client.post('/api/v1/store/agent/chat', json={'message': '继续', 'conversation_id': cid}).status_code, 409)
+        guide = self.client.post('/api/v1/store/agent/chat', json={'message': '我要退货'}).json()['data']
+        self.assertEqual(guide['retrieval_source'], 'scope_boundary')
+        self.assertEqual(guide['products'], [])
+        self.assertIn('售后客服', guide['message'])
+        self.assertEqual(self.ask_support({'message': '继续', 'conversation_id': guide['conversation_id']}).status_code, 409)
+        self.assertEqual(self.client.get('/api/v1/store/agent/conversations?channel=support').json()['data'][0]['id'], cid)
+        self.assertEqual(self.client.get('/api/v1/store/agent/conversations?channel=shopping').json()['data'][0]['id'], guide['conversation_id'])
+        with patch.object(app_module, 'qwen_chat', return_value=None) as model:
+            result = self.client.post('/api/v1/store/agent/chat',
+                json={'message': '想买别的东西'}).json()['data']
+            self.assertEqual(result['intent']['type'], 'shopping')
+            self.assertFalse(any('我要退货' in turn['content'] for turn in model.call_args[0][0]))
+            self.assertTrue(all(set(turn) == {'role', 'content'} for turn in model.call_args[0][0]))
+        result = self.client.post('/api/v1/store/agent/chat', json={'message': '这款多少钱', 'conversation_id': result['conversation_id']}).json()['data']
+        self.assertEqual(result['products'], [])
+        self.assertEqual(result['retrieval_source'], 'clarification')
+
+    def test_support_resolves_exact_owned_tracking_and_keeps_canonical_order(self):
+        def create_order():
+            return self.client.post('/api/v1/store/orders', json={
+                'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': '运单客服',
+                'address': '江西省赣州市南康区东山镇', 'email': 'demo@example.com'}).json()['data']['id']
+        oid = create_order()
+        self.assertEqual(self.client.patch(f'/api/v1/merchant/orders/{oid}/shipment', headers=self.merchant_headers,
+            json={'carrier': '菜鸟无忧物流', 'tracking_number': '99999999999'}).status_code, 200)
+        matched = self.ask_support({'message': '99999999999这个是订单号，我要退货'}).json()['data']
+        self.assertEqual(matched['intent']['order_id'], oid)
+        self.assertIn('已通过运单号 99999999999', matched['message'])
+        self.assertIn('申请退货', matched['message'])
+        follow = self.ask_support({'message': '退款呢', 'conversation_id': matched['conversation_id']}).json()['data']
+        self.assertEqual(follow['intent']['order_id'], oid)
+        self.assertIn(oid, follow['message'])
+        wrong = self.ask_support({'message': '999999999999这个是订单号'}).json()['data']
+        self.assertEqual(wrong['sources'], [])
+        self.assertIn('位数须一致', wrong['message'])
+        self.assertNotIn(oid, wrong['message'])
+        other = self.register_user({'email': 'tracking-other@example.com', 'password': 'otherpass123', 'display_name': '其他人'}).json()['data']
+        foreign = self.ask_support({'message': '99999999999我要退货'}, {'Authorization': 'Bearer ' + other['token']}).json()['data']
+        self.assertEqual(foreign['sources'], [])
+        self.assertNotIn(oid, foreign['message'])
+        second = create_order()
+        self.client.patch(f'/api/v1/merchant/orders/{second}/shipment', headers=self.merchant_headers,
+            json={'carrier': '菜鸟无忧物流', 'tracking_number': '99999999999'})
+        ambiguous = self.ask_support({'message': '99999999999我要退货'}).json()['data']
+        self.assertIn('多个订单', ambiguous['message'])
+        self.assertEqual(ambiguous['sources'], [])
+        self.assertIn(oid, ambiguous['message']); self.assertIn(second, ambiguous['message'])
+        self.client.patch(f'/api/v1/merchant/orders/{second}/shipment', headers=self.merchant_headers,
+            json={'tracking_number': 'SF202611050001'})
+        alpha = self.ask_support({'message': '查询运单sf202611050001的物流'}).json()['data']
+        self.assertEqual(alpha['intent']['order_id'], second)
+        self.assertEqual(alpha['products'], [])
+        self.client.patch(f'/api/v1/merchant/orders/{second}/shipment', headers=self.merchant_headers,
+            json={'tracking_number': 'EA123456789CN'})
+        ems = self.ask_support({'message': '查询运单EA123456789CN的物流'}).json()['data']
+        self.assertEqual(ems['intent']['order_id'], second)
+
+    def test_legacy_mixed_conversations_split_once_without_losing_messages(self):
+        conn = sqlite3.connect(':memory:'); conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        conn.executescript('''
+            CREATE TABLE conversations(id TEXT PRIMARY KEY,user_id TEXT,title TEXT,created_at TEXT,updated_at TEXT);
+            CREATE TABLE conversation_messages(id INTEGER PRIMARY KEY,conversation_id TEXT,user_id TEXT,role TEXT,content TEXT,metadata TEXT,created_at TEXT);
+            CREATE TABLE agent_runs(id TEXT PRIMARY KEY,conversation_id TEXT,agent_type TEXT);
+            INSERT INTO conversations VALUES('OLD','USR-DEMO','旧会话','2026-11-01','2026-11-05');
+            INSERT INTO agent_runs VALUES('RUN-SUPPORT','OLD','customer_service');
+            INSERT INTO agent_runs VALUES('RUN-GUIDE','OLD','shopping_guide');
+        ''')
+        texts = [('user', '想买背包'), ('assistant', '推荐轻量背包'), ('user', '我要退货'),
+                 ('assistant', '请提供订单号'), ('user', '99999999999'), ('assistant', '请核对编号'),
+                 ('user', '改买耳机'), ('assistant', '推荐降噪耳机')]
+        for index, (role, text) in enumerate(texts, 1):
+            conn.execute('INSERT INTO conversation_messages VALUES(?,?,?,?,?,?,?)',
+                         (index, 'OLD', 'USR-DEMO', role, text, '{}', '2026-11-05'))
+        app_module.migrate_conversation_channels(conn)
+        rows = conn.execute('SELECT * FROM conversations ORDER BY channel').fetchall()
+        self.assertEqual(len(rows), 2)
+        support_cid = next(row['id'] for row in rows if row['channel'] == 'support')
+        for cid, expected in [('OLD', [1, 2, 7, 8]), (support_cid, [3, 4, 5, 6])]:
+            self.assertEqual([row['id'] for row in conn.execute('SELECT id FROM conversation_messages WHERE conversation_id=? ORDER BY id', (cid,))], expected)
+        self.assertEqual(conn.execute("SELECT conversation_id FROM agent_runs WHERE id='RUN-SUPPORT'").fetchone()[0], support_cid)
+        self.assertEqual(conn.execute("SELECT conversation_id FROM agent_runs WHERE id='RUN-GUIDE'").fetchone()[0], 'OLD')
+        app_module.migrate_conversation_channels(conn)
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM conversations').fetchone()[0], 2)
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM conversation_messages').fetchone()[0], 8)
+
+    def test_map_preserves_final_checkpoint_and_never_invents_destination(self):
+        oid = self.client.post('/api/v1/store/orders', json={
+            'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': '地图回归',
+            'address': '江西省赣州市东山镇', 'email': 'demo@example.com'}).json()['data']['id']
+        coordinates = {'上海市浦东新区世纪大道1号': (121.4998, 31.2397),
+                       '武汉分拨中心': (114.3, 30.6), '江西省赣州市': (114.94, 25.83)}
+        with patch.object(app_module, 'amap_geocode', side_effect=coordinates.get):
+            paid = self.client.get(f'/api/v1/store/orders/{oid}/map').json()['data']
+            self.assertEqual(paid['polyline'], [[121.4998, 31.2397]])
+            self.assertEqual(paid['destination']['location'], [114.94, 25.83])
+            self.assertTrue(paid['destination']['approximate'])
+            self.client.patch(f'/api/v1/merchant/orders/{oid}/status', headers=self.merchant_headers,
+                json={'status': 'SHIPPED', 'carrier': '菜鸟', 'tracking_number': '99999999999'})
+            for status, location in [('SHIPPED', '武汉分拨中心'), ('COMPLETED', '江西省赣州市东山镇')]:
+                response = self.client.post(f'/api/v1/merchant/orders/{oid}/shipment-events', headers=self.merchant_headers,
+                    json={'status': status, 'location': location})
+                self.assertEqual(response.status_code, 200)
+            completed = self.client.get(f'/api/v1/store/orders/{oid}/map').json()['data']
+        self.assertEqual(completed['polyline'], [[121.4998, 31.2397], [114.3, 30.6], [114.94, 25.83]])
+        self.assertEqual(completed['checkpoints'][-1]['location'], [114.94, 25.83])
+        self.assertEqual(completed['unresolved'], [])
+        # Without geocoding, the final location stays unresolved, not "Shanghai".
+        unavailable = self.client.get(f'/api/v1/store/orders/{oid}/map').json()['data']
+        self.assertIsNone(unavailable['destination']['location'])
+        self.assertIn('江西省赣州市东山镇', unavailable['unresolved'])
+        self.assertEqual(len(unavailable['polyline']), 1)
 
     def test_merchant_product_crud_publish_version_and_order_snapshot(self):
         payload = {
             'title': '版本控制旅行水壶', 'description': '适合跨境出行的轻量保温水壶，支持快速清洗。',
             'category': '户外生活', 'price_cny': 18900, 'stock': 8,
-            'tags': ['保温', '便携'], 'translations': {'en': 'Travel Bottle'}, 'status': 'DRAFT'
+            'tags': ['保温', '便携'], 'translations': {'en': 'Travel Bottle'}, 'status': 'DRAFT', 'images': PRODUCT_IMAGES
         }
         created = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json=payload)
         self.assertEqual(created.status_code, 200); product = created.json()['data']; self.assertEqual(product['status'], 'DRAFT')
@@ -148,7 +782,7 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(self.client.post('/api/v1/merchant/products', json={'title':'越权','description':'这是一个不应被消费者创建的商品。','price_cny':100,'stock':1}, headers=self.consumer_headers).status_code, 403)
         bad = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json={'title':'坏数据','description':'这是一个合法长度但字段不合法的商品。','price_cny':1.2,'stock':1,'category':'未知分类'})
         self.assertEqual(bad.status_code, 422)
-        valid = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json={'title':'库存边界商品','description':'这是一个用于验证库存边界的商品描述。','price_cny':100,'stock':0,'status':'ACTIVE'})
+        valid = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json={'title':'库存边界商品','description':'这是一个用于验证库存边界的商品描述。','price_cny':100,'stock':0,'status':'ACTIVE','images':PRODUCT_IMAGES})
         self.assertEqual(valid.status_code, 200); product = valid.json()['data']
         self.assertEqual(self.client.post('/api/v1/store/cart/preview', json={'region':'CN','items':[{'product_id':product['id'],'quantity':1}]}).status_code, 409)
         self.assertEqual(self.client.patch(f'/api/v1/merchant/products/{product["id"]}', headers=self.merchant_headers, json={'expected_version':product['version']}).status_code, 422)
@@ -159,7 +793,7 @@ class CommerceApiTest(unittest.TestCase):
         saved = self.client.put('/api/v1/store/cart', json={'region':'US','items':[{'product_id':product['id'],'quantity':2}]})
         self.assertEqual(saved.status_code, 200); self.assertEqual(saved.json()['data']['region']['code'], 'US')
         self.assertEqual(saved.json()['data']['items'][0]['quantity'], 2)
-        registered = self.client.post('/api/v1/auth/register', json={'email':'cart-user@example.com','password':'cartpass123','display_name':'购物车用户'})
+        registered = self.register_user({'email':'cart-user@example.com','password':'cartpass123','display_name':'购物车用户'})
         other_headers = {'Authorization': f"Bearer {registered.json()['data']['token']}"}
         other_cart = self.client.get('/api/v1/store/cart', headers=other_headers)
         self.assertEqual(other_cart.status_code, 200); self.assertEqual(other_cart.json()['data']['items'], [])
@@ -175,7 +809,7 @@ class CommerceApiTest(unittest.TestCase):
         product = self.client.get('/api/v1/store/products').json()['data'][0]
         duplicate = self.client.put('/api/v1/store/cart', headers=self.consumer_headers, json={'region':'CN','items':[{'product_id':product['id'],'quantity':1},{'product_id':product['id'],'quantity':1}]})
         self.assertEqual(duplicate.status_code, 422)
-        merchant_product = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json={'title':'购物车下架测试','description':'用于验证下架后购物车自动清理的测试商品。','price_cny':100,'stock':4,'status':'ACTIVE'}).json()['data']
+        merchant_product = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json={'title':'购物车下架测试','description':'用于验证下架后购物车自动清理的测试商品。','price_cny':100,'stock':4,'status':'ACTIVE','images':PRODUCT_IMAGES}).json()['data']
         self.assertEqual(self.client.put('/api/v1/store/cart', headers=self.consumer_headers, json={'region':'CN','items':[{'product_id':merchant_product['id'],'quantity':1}]}).status_code, 200)
         self.assertEqual(self.client.patch(f'/api/v1/merchant/products/{merchant_product["id"]}/status', headers=self.merchant_headers, json={'status':'DRAFT','expected_version':merchant_product['version']}).status_code, 200)
         self.assertEqual(self.client.get('/api/v1/store/cart', headers=self.consumer_headers).json()['data']['items'], [])
@@ -199,7 +833,7 @@ class CommerceApiTest(unittest.TestCase):
         order = self.client.post('/api/v1/store/orders', json={'region':'CN','items':[{'product_id':product['id'],'quantity':1}], 'customer_name':'售后用户','address':'上海市浦东新区1号','email':'demo@example.com'}).json()['data']
         created = self.client.post(f"/api/v1/store/orders/{order['id']}/returns", json={'email':'demo@example.com','reason':'商品不合适'})
         self.assertEqual(created.status_code, 200); return_id = created.json()['data']['id']
-        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status", headers=self.merchant_headers, json={'status':'SHIPPED'}).status_code, 409)
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status", headers=self.merchant_headers, json={'status':'SHIPPED','carrier':'顺丰国际','tracking_number':'SF1'}).status_code, 409)
         pending = self.client.get('/api/v1/merchant/returns', headers=self.merchant_headers).json()['data'][0]
         self.assertEqual(pending['status'], 'REQUESTED'); self.assertEqual(pending['version'], 1)
         approved = self.client.patch(f'/api/v1/merchant/returns/{return_id}/review', headers=self.merchant_headers, json={'decision':'APPROVED','note':'符合退货政策','expected_version':1})
@@ -226,8 +860,10 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual([item['product']['id'] for item in remaining], [products[1]['id']])
 
     def test_fifth_stage_personalized_cold_start_and_agent_feedback(self):
-        products = self.client.get('/api/v1/store/products').json()['data'][:2]
-        other = self.client.post('/api/v1/auth/register', json={
+        # Compare two known baseline products; catalog expansion may push an
+        # unrelated low-score product outside the recommendation top six.
+        products = [self.client.get(f'/api/v1/store/products/{pid}').json()['data'] for pid in (1, 5)]
+        other = self.register_user({
             'email': 'fifth-stage@example.com', 'password': 'fifthpass123', 'display_name': '第五阶段用户'
         }).json()['data']
         other_headers = {'Authorization': f"Bearer {other['token']}"}
@@ -281,6 +917,7 @@ class CommerceApiTest(unittest.TestCase):
             conn = sqlite3.connect(migration_db)
             columns = {row[1] for row in conn.execute('PRAGMA table_info(agent_runs)')}
             self.assertIn('user_id', columns)
+            self.assertTrue({'langfuse_trace_id', 'latency_ms', 'strategy'} <= columns)
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM agent_feedback').fetchone()[0], 0)
             conn.close()
         finally:
@@ -310,7 +947,7 @@ class CommerceApiTest(unittest.TestCase):
     def test_concurrent_last_stock_order_and_duplicate_draft_approval(self):
         product = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers,
             json={'title': '最后一件库存', 'description': '验证并发下单不会超卖的测试商品。',
-                  'price_cny': 10000, 'stock': 1, 'status': 'ACTIVE'}).json()['data']
+                  'price_cny': 10000, 'stock': 1, 'status': 'ACTIVE', 'images': PRODUCT_IMAGES}).json()['data']
         payload = {'region': 'CN', 'items': [{'product_id': product['id'], 'quantity': 1}],
                    'customer_name': '并发买家', 'address': '上海市浦东新区1号', 'email': 'demo@example.com'}
         barrier = Barrier(2)
@@ -322,7 +959,7 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(sorted(results), [200, 409])
         self.assertEqual(self.client.get(f'/api/v1/store/products/{product["id"]}').json()['data']['stock'], 0)
         draft = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
-            json={'title': '并发发布商品', 'description': '验证同一草稿只发布一次的测试商品。', 'price_cny': 10000, 'stock': 2}).json()['data']
+            json={'title': '并发发布商品', 'description': '验证同一草稿只发布一次的测试商品。', 'price_cny': 10000, 'stock': 2, 'images': PRODUCT_IMAGES}).json()['data']
         barrier = Barrier(2)
         def approve():
             barrier.wait()
@@ -346,16 +983,18 @@ class CommerceApiTest(unittest.TestCase):
 
     def test_localized_search_stock_and_feedback_validation(self):
         results = self.client.get('/api/v1/store/products?region=US&lang=en&q=backpack').json()['data']
-        self.assertEqual(len(results), 1)
+        self.assertGreaterEqual(len(results), 1)
+        self.assertTrue(all('backpack' in item['title'].lower() for item in results))
         self.assertEqual(self.client.get('/api/v1/store/products/1?region=INVALID').status_code, 400)
         product = self.client.get('/api/v1/merchant/products/1', headers=self.merchant_headers).json()['data']
         self.client.patch('/api/v1/merchant/products/1', headers=self.merchant_headers,
             json={'expected_version': product['version'], 'stock': 0})
         guide = self.client.post('/api/v1/store/agent/chat', json={'message': '背包'}).json()['data']
-        self.assertEqual(guide['products'], [])
+        self.assertNotIn(1, [item['id'] for item in guide['products']])
+        self.assertTrue(all(item['stock'] > 0 for item in guide['products']))
         self.assertEqual(self.client.post(f'/api/v1/store/agent-runs/{guide["run_id"]}/feedback',
             json={'score': True, 'helpful': True}).status_code, 422)
-        self.assertEqual(self.client.post('/api/v1/auth/register', json={'email': 'space@example.com',
+        self.assertEqual(self.register_user({'email': 'space@example.com',
             'password': 'password123', 'display_name': '   '}).status_code, 422)
 
     def test_refund_failure_rolls_back_all_inventory_and_payment(self):
@@ -377,5 +1016,308 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(conn.execute('SELECT COUNT(*) n FROM refunds').fetchone()['n'], 0)
         self.assertEqual(conn.execute('SELECT status FROM orders WHERE id=?', (order['id'],)).fetchone()['status'], 'PAID')
         conn.close()
+
+    def register_other(self, email='isolation@example.com'):
+        result = self.register_user({
+            'email': email, 'password': 'isolation123', 'display_name': '隔离用户'})
+        self.assertEqual(result.status_code, 200)
+        return {'Authorization': 'Bearer ' + result.json()['data']['token']}
+
+    def completed_order(self):
+        order = self.client.post('/api/v1/store/orders', json={
+            'region': 'CN', 'items': [{'product_id': 1, 'quantity': 1}],
+            'customer_name': '评价用户', 'address': '上海市浦东新区1号',
+            'email': 'demo@example.com'}).json()['data']
+        for status in ('SHIPPED', 'COMPLETED'):
+            self.assertEqual(self.client.patch(f"/api/v1/merchant/orders/{order['id']}/status",
+                headers=self.merchant_headers, json={'status': status, 'carrier': '顺丰国际', 'tracking_number': 'SF-REVIEW'}).status_code, 200)
+        return order['id']
+
+    def test_favorites_ownership_idempotence_and_current_counts(self):
+        other = self.register_other()
+        for _ in range(2):
+            self.assertEqual(self.client.put('/api/v1/store/favorites/1?region=JP').status_code, 200)
+        self.client.put('/api/v1/store/favorites/2')
+        self.assertEqual(self.client.get('/api/v1/store/favorites', headers=other).json()['data'], [])
+        self.assertEqual({p['id'] for p in self.client.get('/api/v1/store/favorites?region=JP&lang=ja').json()['data']}, {1, 2})
+        self.assertTrue(all(p['currency'] == 'JPY' for p in self.client.get('/api/v1/store/favorites?region=JP').json()['data']))
+        self.client.put('/api/v1/store/favorites/1', headers=other)
+        dashboard = self.client.get('/api/v1/merchant/dashboard', headers=self.merchant_headers).json()['data']
+        self.assertEqual(dashboard['favorite_users'], 2)
+        products = self.client.get('/api/v1/merchant/products', headers=self.merchant_headers).json()['data']
+        self.assertEqual(next(p for p in products if p['id'] == 1)['favorite_users'], 2)
+        conn = app_module.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE event_type='favorite'").fetchone()[0], 3)
+        conn.close()
+        self.client.delete('/api/v1/store/favorites/1', headers=other)
+        self.assertEqual(self.client.get('/api/v1/store/favorites', headers=other).json()['data'], [])
+        self.assertEqual(self.client.get('/api/v1/merchant/dashboard', headers=self.merchant_headers).json()['data']['favorite_users'], 1)
+        for _ in range(2):
+            self.assertEqual(self.client.delete('/api/v1/store/favorites/1').status_code, 200)
+        self.client.delete('/api/v1/store/favorites/2')
+        self.assertEqual(self.client.get('/api/v1/merchant/dashboard', headers=self.merchant_headers).json()['data']['favorite_users'], 0)
+
+    def test_favorites_role_validation_and_unavailable_products(self):
+        for headers, expected in (({'Authorization': ''}, 401), (self.merchant_headers, 403)):
+            self.assertEqual(self.client.get('/api/v1/store/favorites', headers=headers).status_code, expected)
+            self.assertEqual(self.client.put('/api/v1/store/favorites/1', headers=headers).status_code, expected)
+            self.assertEqual(self.client.delete('/api/v1/store/favorites/1', headers=headers).status_code, expected)
+        self.assertEqual(self.client.put('/api/v1/store/favorites/99999').status_code, 404)
+        self.assertEqual(self.client.put('/api/v1/store/favorites/1?region=INVALID').status_code, 400)
+        self.assertEqual(self.client.get('/api/v1/store/favorites?region=INVALID').status_code, 400)
+        self.client.put('/api/v1/store/favorites/1')
+        product = self.client.get('/api/v1/merchant/products/1', headers=self.merchant_headers).json()['data']
+        self.client.patch('/api/v1/merchant/products/1/status', headers=self.merchant_headers,
+            json={'expected_version': product['version'], 'status': 'DRAFT'})
+        self.assertEqual(self.client.put('/api/v1/store/favorites/1').status_code, 404)
+        self.assertEqual(self.client.get('/api/v1/store/favorites').json()['data'][0]['status'], 'DRAFT')
+        self.assertEqual(self.client.delete('/api/v1/store/favorites/1').status_code, 200)
+
+    def test_order_review_and_merchant_reply_persist_and_remain_private(self):
+        oid = self.completed_order()
+        other = self.register_other()
+        payload = {'score': 5, 'content': '  很喜欢这款商品 <script>test</script>  '}
+        self.assertEqual(self.client.post(f'/api/v1/store/orders/{oid}/review', headers=other, json=payload).status_code, 404)
+        response = self.client.post(f'/api/v1/store/orders/{oid}/review', json=payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['data']['content'], payload['content'].strip())
+        self.assertEqual(self.client.post(f'/api/v1/store/orders/{oid}/review', json=payload).status_code, 409)
+        self.assertEqual(self.client.get('/api/v1/merchant/reviews').status_code, 403)
+        rows = self.client.get('/api/v1/merchant/reviews', headers=self.merchant_headers).json()['data']
+        self.assertEqual(rows[0]['order_id'], oid)
+        self.assertEqual(rows[0]['items'][0]['product']['id'], 1)
+        self.assertEqual(self.client.post(f'/api/v1/merchant/reviews/{oid}/reply', json={'content': '谢谢反馈'}).status_code, 403)
+        self.assertEqual(self.client.post(f'/api/v1/merchant/reviews/{oid}/reply', headers=self.merchant_headers, json={'content': '  谢谢反馈  '}).status_code, 200)
+        self.assertEqual(self.client.post(f'/api/v1/merchant/reviews/{oid}/reply', headers=self.merchant_headers, json={'content': '覆盖原回复'}).status_code, 409)
+        app_module.init_db()
+        review = next(o for o in self.client.get('/api/v1/store/orders').json()['data'] if o['id'] == oid)['review']
+        self.assertEqual(review['reply'], '谢谢反馈')
+        self.assertEqual(review['replied_by'], 'USR-MERCHANT')
+        self.assertTrue(review['replied_at'])
+        self.assertEqual(self.client.get('/api/v1/store/orders', headers=other).json()['data'], [])
+
+    def test_review_status_input_and_role_boundaries(self):
+        order = self.client.post('/api/v1/store/orders', json={'region': 'CN',
+            'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': '待付款评价',
+            'address': '上海市浦东新区1号', 'email': 'demo@example.com'}).json()['data']
+        oid = order['id']; path = f'/api/v1/store/orders/{oid}/review'
+        valid = {'score': 4, 'content': '这是评价'}
+        self.assertEqual(self.client.post(path, json=valid).status_code, 409)
+        for invalid in ({'score': 0, 'content': '评价'}, {'score': True, 'content': '评价'},
+                        {'score': '5', 'content': '评价'}, {'score': 6, 'content': '评价'},
+                        {'score': 5, 'content': '   '}, {'score': 5, 'content': '字' * 1001},
+                        {**valid, 'user_id': 'USR-MERCHANT'}):
+            self.assertEqual(self.client.post(path, json=invalid).status_code, 422)
+        for headers, expected in (({'Authorization': ''}, 401), (self.merchant_headers, 403)):
+            self.assertEqual(self.client.post(path, headers=headers, json=valid).status_code, expected)
+        self.assertEqual(self.client.post('/api/v1/store/orders/missing/review', json=valid).status_code, 404)
+        self.assertEqual(self.client.post('/api/v1/merchant/reviews/missing/reply', headers=self.merchant_headers,
+            json={'content': '回复内容'}).status_code, 404)
+        self.assertEqual(self.client.post('/api/v1/merchant/reviews/missing/reply', headers=self.merchant_headers,
+            json={'content': '   '}).status_code, 422)
+        oid = self.completed_order()
+        self.client.post(f'/api/v1/store/orders/{oid}/returns', json={'email': 'demo@example.com', 'reason': '商品不适合'})
+        ret = self.client.get('/api/v1/merchant/returns', headers=self.merchant_headers).json()['data'][0]
+        approved = self.client.patch(f"/api/v1/merchant/returns/{ret['id']}/review", headers=self.merchant_headers,
+            json={'decision': 'APPROVED', 'note': '退款通过', 'expected_version': ret['version']}).json()['data']
+        self.client.post(f"/api/v1/merchant/returns/{ret['id']}/refund", headers=self.merchant_headers,
+            json={'note': '退款完成', 'restock': False, 'expected_version': approved['version']})
+        self.assertEqual(self.client.post(f'/api/v1/store/orders/{oid}/review', json=valid).status_code, 409)
+
+    def test_concurrent_favorites_reviews_and_replies_have_one_effect(self):
+        def race(path, method, payload=None, headers=None):
+            barrier = Barrier(2)
+            def send(_):
+                barrier.wait()
+                return self.client.request(method, path, json=payload, headers=headers or self.consumer_headers).status_code
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                return sorted(pool.map(send, range(2)))
+        self.assertEqual(race('/api/v1/store/favorites/1', 'PUT'), [200, 200])
+        conn = app_module.db()
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM favorites').fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE event_type='favorite'").fetchone()[0], 1)
+        conn.close()
+        oid = self.completed_order()
+        self.assertEqual(race(f'/api/v1/store/orders/{oid}/review', 'POST', {'score': 5, 'content': '并发评价'}), [200, 409])
+        self.assertEqual(race(f'/api/v1/merchant/reviews/{oid}/reply', 'POST', {'content': '并发回复'}, self.merchant_headers), [200, 409])
+
+    def test_consumer_merchant_memory_namespaces_and_expired_token(self):
+        other = self.register_other()
+        conversations = []
+        for headers, message in ((self.consumer_headers, '消费者的私有预算'), (other, '另一个人的私有尺寸'),
+                                 (self.merchant_headers, '商家的私有计划')):
+            with patch.object(app_module, 'qwen_chat', return_value='只记住当前账号'):
+                response = self.client.post('/api/v1/store/agent/chat', headers=headers, json={'message': message})
+            self.assertEqual(response.status_code, 200)
+            cid = response.json()['data']['conversation_id']; conversations.append((headers, cid, message))
+            self.assertEqual(len(self.client.get('/api/v1/store/agent/conversations', headers=headers).json()['data']), 1)
+        self.assertEqual(len({c[1] for c in conversations}), 3)
+        for own_headers, own_cid, own_message in conversations:
+            for foreign_headers, foreign_cid, _ in conversations:
+                if foreign_cid == own_cid:
+                    continue
+                self.assertEqual(self.client.get(f'/api/v1/store/agent/conversations/{foreign_cid}', headers=own_headers).status_code, 404)
+                self.assertEqual(self.client.post('/api/v1/store/agent/chat', headers=own_headers,
+                    json={'message': '继续对话', 'conversation_id': foreign_cid}).status_code, 404)
+            with patch.object(app_module, 'qwen_chat', return_value='上下文隔离') as mocked:
+                self.client.post('/api/v1/store/agent/chat', headers=own_headers,
+                    json={'message': '请继续', 'conversation_id': own_cid})
+                context = str(mocked.call_args[0][0])
+                self.assertIn(own_message, context)
+                for _, cid, text in conversations:
+                    if cid != own_cid:
+                        self.assertNotIn(text, context)
+        self.assertEqual(self.client.post('/api/v1/store/agent/chat', headers={'Authorization': 'Bearer invalid'},
+            json={'message': '我的计划'}).status_code, 401)
+        self.assertEqual(self.client.post('/api/v1/store/agent/chat', headers={'Authorization': ''},
+            json={'message': '继续', 'conversation_id': conversations[0][1]}).status_code, 401)
+        anonymous = self.client.post('/api/v1/store/agent/chat', headers={'Authorization': ''}, json={'message': '背包'}).json()['data']
+        self.assertIsNone(anonymous['conversation_id'])
+        runs = self.client.get('/api/v1/merchant/agent-runs', headers=self.merchant_headers).json()['data']
+        self.assertTrue(all(not {'input_text', 'output_text', 'user_id', 'conversation_id'} & row.keys() for row in runs))
+
+    def test_search_history_recent_seven_private_and_persistent(self):
+        for i in range(9):
+            self.assertEqual(self.client.post('/api/v1/store/search', json={'q':f'查询{i}'}).status_code, 200)
+        self.client.post('/api/v1/store/search', json={'q':'  查询3  '})
+        history = self.client.get('/api/v1/store/search-history').json()['data']
+        self.assertEqual([x['query'] for x in history], ['查询3','查询8','查询7','查询6','查询5','查询4','查询2'])
+        app_module.init_db()
+        self.assertEqual(self.client.get('/api/v1/store/search-history').json()['data'], history)
+        other = self.register_other('search-other@example.com')
+        self.assertEqual(self.client.get('/api/v1/store/search-history', headers=other).json()['data'], [])
+        self.client.post('/api/v1/store/search', headers=other, json={'q':'另一账号'})
+        self.client.post('/api/v1/store/search', headers={'Authorization':''}, json={'q':'匿名查询'})
+        self.assertEqual(self.client.get('/api/v1/store/search-history').json()['data'], history)
+        self.assertEqual(self.client.get('/api/v1/store/search-history', headers={'Authorization':''}).status_code, 401)
+        self.assertEqual(self.client.get('/api/v1/store/search-history', headers=self.merchant_headers).status_code, 403)
+        self.assertEqual(self.client.post('/api/v1/store/search', headers={'Authorization':'Bearer invalid'}, json={'q':'失效查询'}).status_code, 401)
+        self.assertEqual(self.client.post('/api/v1/store/search', json={'q':'x'*121}).status_code, 422)
+        self.client.delete('/api/v1/store/search-history', headers=other)
+        self.assertEqual(self.client.get('/api/v1/store/search-history').json()['data'], history)
+
+    def test_comparison_respects_subject_price_and_order_quantity(self):
+        def create(title, price, category='旅行装备', stock=10):
+            response = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json={
+                'title':title,'description':'用于验证商品对比的完整商品描述。','category':category,
+                'price_cny':price,'stock':stock,'images':PRODUCT_IMAGES,'status':'ACTIVE'})
+            self.assertEqual(response.status_code, 200)
+            return response.json()['data']
+        base = create('户外旅行背包测试', 30000)
+        high = create('多层旅行背包测试', 33000)
+        low = create('超轻旅行背包测试', 29000)
+        expensive = create('豪华旅行背包测试', 90000)
+        unrelated = create('多层旅行箱测试', 30000)
+        wrong_leaf = create('旅行背包标题但归类旅行箱', 30000, category='旅行装备 / 旅行箱')
+        same_leaf = create('同款不同品牌型号', 30500, category='旅行装备 / 旅行背包')
+        empty = create('缺货旅行背包测试', 30000, stock=0)
+        for product,quantity in ((high,4),(low,1)):
+            self.client.post('/api/v1/store/orders', json={
+                'region':'CN','items':[{'product_id':product['id'],'quantity':quantity}],
+                'customer_name':'对比买家','address':'上海市浦东新区1号','email':'demo@example.com'})
+        response = self.client.get(f"/api/v1/store/products/{base['id']}/compare?region=JP&limit=4&source=platform").json()['data']
+        items = response['items']
+        self.assertEqual([p['id'] for p in items[:3]], [base['id'],high['id'],low['id']])
+        self.assertEqual(items[1]['sales_count'], 4)
+        self.assertTrue(all(p['currency']=='JPY' for p in items))
+        self.assertFalse({expensive['id'],unrelated['id'],wrong_leaf['id'],empty['id']} & {p['id'] for p in items})
+        self.assertIn(same_leaf['id'], {p['id'] for p in items})
+        self.assertEqual(response['criteria']['source'], 'platform_orders')
+        conn = app_module.db()
+        conn.execute("UPDATE orders SET status='REFUNDED'")
+        conn.commit();conn.close()
+        refunded = self.client.get(f"/api/v1/store/products/{base['id']}/compare?limit=4&source=platform").json()['data']
+        self.assertTrue(all(p['sales_count'] == 0 for p in refunded['items']))
+
+    def test_taobao_snapshot_comparison_source_price_sales_and_freshness(self):
+        route = '/api/v1/merchant/products/1/taobao-comparisons'
+        def offer(i, price, text, days=0):
+            return {'title':f'旅行背包对比测试 {i}', 'shop_name':'测试店铺', 'sku':'15L 防水背包',
+                    'similarity_note':'同类型旅行背包，相近容量与面料', 'price_cny':price,
+                    'sales_text':text, 'source_url':f'https://item.taobao.com/item.htm?id={i}&tracking=discard',
+                    'captured_at':(datetime.now(timezone.utc)-timedelta(days=days)).isoformat()}
+        offers = [offer(101,26900,'月销1.2万+'),offer(102,28000,'月销1000+'),
+                  offer(103,30000,'100万+人付款'),offer(104,34971,'月销999万+'),
+                  offer(105,22000,'月销999万+',days=8),offer(106,18829,'月销999万+'),
+                  offer(107,26900,'月销100万+人付款'),offer(108,26900,'100万+人收货')]
+        self.assertEqual(self.client.put(route, json={'items':offers}).status_code, 403)
+        self.assertEqual(self.client.put(route, headers={'Authorization':''},json={'items':offers}).status_code, 401)
+        self.assertEqual(self.client.put(route, headers=self.merchant_headers,json={'items':offers}).status_code, 200)
+        saved = self.client.get(route,headers=self.merchant_headers).json()['data']
+        self.assertNotIn('tracking',saved[0]['source_url'])
+        self.assertEqual(self.client.get(route).status_code, 403)
+        data = self.client.get('/api/v1/store/products/1/compare?region=JP&limit=4').json()['data']
+        self.assertEqual(data['criteria']['source'],'taobao_snapshots')
+        self.assertEqual(data['status'],'available')
+        self.assertEqual([p['title'] for p in data['external_items']],['旅行背包对比测试 101','旅行背包对比测试 102'])
+        self.assertEqual(data['external_items'][0]['sales_text'],'月销1.2万+')
+        self.assertEqual(data['external_items'][0]['sales_lower_bound'],12000)
+        self.assertEqual(data['external_items'][0]['currency'],'JPY')
+        self.assertEqual(data['external_items'][0]['price_cny'],26900)
+        self.assertEqual(data['external_items'][0]['price'],5864)
+        self.assertNotIn('sales_count',data['items'][0])
+        app_module.init_db()
+        self.assertEqual(len(self.client.get(route,headers=self.merchant_headers).json()['data']),8)
+        for invalid in [
+            {**offers[0],'source_url':'https://item.taobao.com.evil.test/item.htm?id=101'},
+            {**offers[0],'source_url':'javascript:alert(1)'},
+            {**offers[0],'sales_text':'评价1万+'},
+            {**offers[0],'captured_at':(datetime.now(timezone.utc)+timedelta(days=1)).isoformat()},
+            {**offers[0],'price_cny':True},
+        ]:
+            self.assertEqual(self.client.put(route,headers=self.merchant_headers,json={'items':[invalid]}).status_code,422)
+        self.assertEqual(len(self.client.get(route,headers=self.merchant_headers).json()['data']),8)
+        self.assertEqual(self.client.put(route,headers=self.merchant_headers,json={'items':[offers[0],offers[0]]}).status_code,422)
+        self.client.put(route,headers=self.merchant_headers,json={'items':[]})
+        empty = self.client.get('/api/v1/store/products/1/compare').json()['data']
+        self.assertEqual(empty['status'],'no_verified_matches')
+        self.assertEqual(empty['external_items'],[])
+        self.assertIn('s.taobao.com/search',empty['search_url'])
+        self.assertEqual(self.client.get('/api/v1/store/products/99999/compare').status_code,404)
+
+    def test_publication_requires_three_images_and_preserves_legacy_edits(self):
+        payload = {'title':'图片校验新品','description':'验证商品正面、侧面和细节图片校验。','price_cny':10000,'stock':10,'status':'ACTIVE'}
+        self.assertEqual(self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json=payload).status_code, 422)
+        payload['status']='DRAFT'
+        product = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers, json=payload).json()['data']
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/products/{product['id']}/status", headers=self.merchant_headers,
+            json={'status':'ACTIVE','expected_version':product['version']}).status_code, 409)
+        edited = self.client.patch(f"/api/v1/merchant/products/{product['id']}", headers=self.merchant_headers,
+            json={'images':PRODUCT_IMAGES,'expected_version':product['version']}).json()['data']
+        published = self.client.patch(f"/api/v1/merchant/products/{product['id']}/status", headers=self.merchant_headers,
+            json={'status':'ACTIVE','expected_version':edited['version']}).json()['data']
+        self.assertEqual(published['images'], PRODUCT_IMAGES)
+        self.assertEqual(self.client.patch(f"/api/v1/merchant/products/{product['id']}", headers=self.merchant_headers,
+            json={'images':PRODUCT_IMAGES[:1],'expected_version':published['version']}).status_code, 409)
+        legacy = self.client.get('/api/v1/merchant/products/1', headers=self.merchant_headers).json()['data']
+        self.assertEqual(self.client.patch('/api/v1/merchant/products/1', headers=self.merchant_headers,
+            json={'stock':7,'expected_version':legacy['version']}).status_code, 200)
+        conn = app_module.db()
+        conn.execute("UPDATE products SET images=? WHERE id=1", (json.dumps(
+            ['https://picsum.photos/seed/atlascart-1-front/640/480', *PRODUCT_IMAGES]),))
+        conn.commit();conn.close()
+        app_module.init_db()
+        preserved = self.client.get('/api/v1/store/products/1').json()['data']
+        self.assertEqual(preserved['images'], PRODUCT_IMAGES)
+        self.assertEqual(preserved['stock'], 7)
+
+    def test_catalog_expansion_is_complete_and_idempotent(self):
+        products = self.client.get('/api/v1/store/products').json()['data']
+        self.assertEqual(len(products), 54)
+        for category in app_module.CATEGORY_TREE:
+            extras = [p for p in products if p['category'] == category and p['id'] > 6]
+            self.assertEqual(len(extras), 2, category)
+            self.assertTrue(all(p['translations'].get('en') and p['translations'].get('ja') and p['stock'] > 0 for p in extras))
+        conn = app_module.db()
+        conn.execute("UPDATE products SET stock=7,title='商家编辑保留',status='DELETED' WHERE id=54")
+        conn.commit();conn.close()
+        app_module.init_db();app_module.init_db()
+        conn = app_module.db()
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM products').fetchone()[0], 54)
+        row = conn.execute('SELECT * FROM products WHERE id=54').fetchone()
+        self.assertEqual((row['stock'], row['title'], row['status']), (7, '商家编辑保留', 'DELETED'))
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM seed_migrations').fetchone()[0], 1)
+        conn.close()
+
 
 if __name__ == '__main__': unittest.main(verbosity=2)

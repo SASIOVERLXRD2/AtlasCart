@@ -55,7 +55,7 @@ class LauncherTest(unittest.TestCase):
                         with opener.open(f'http://127.0.0.1:{port}{path}', timeout=.2) as response:
                             self.assertEqual(response.status, 200)
                     with opener.open(f'http://127.0.0.1:{self.front}/app.js', timeout=.2) as response:
-                        self.assertIn('2026-10-08-agent-integrations-v2', response.read().decode())
+                        self.assertEqual(response.read().decode(), (self.root / 'frontend' / 'app.js').read_text())
                     break
                 except OSError:
                     if process.poll() is not None:

@@ -29,9 +29,9 @@ trap 'exit 143' TERM
 import importlib
 import sys
 
-if sys.version_info < (3, 9):
-    raise SystemExit("需要 Python 3.9 或更新版本。")
-for name in ("fastapi", "uvicorn", "pydantic"):
+if sys.version_info < (3, 10):
+    raise SystemExit("需要 Python 3.10 或更新版本。")
+for name in ("fastapi", "uvicorn", "pydantic", "captcha", "langfuse"):
     try:
         importlib.import_module(name)
     except ImportError:

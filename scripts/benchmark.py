@@ -30,7 +30,8 @@ def run(samples=40):
                 product = dict(conn.execute('SELECT * FROM products WHERE id=1').fetchone())
                 fields = list(product)
                 placeholders = ','.join('?' for _ in fields)
-                for index in range(7, 507):
+                first_id = conn.execute('SELECT MAX(id)+1 FROM products').fetchone()[0]
+                for index in range(first_id, 507):
                     row = {**product, 'id': index, 'title': f'Benchmark Product {index}'}
                     conn.execute(f"INSERT INTO products({','.join(fields)}) VALUES({placeholders})", [row[name] for name in fields])
                 timestamp = api.now()

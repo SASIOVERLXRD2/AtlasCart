@@ -1,0 +1,647 @@
+// Runs against disposable services and a temporary database. No demo data is touched.
+const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {mkdirSync} = require('node:fs');
+const path = require('node:path');
+const {chromium} = require('playwright');
+const root = path.resolve(__dirname, '..');
+const python = process.env.PYTHON || 'python3';
+const pythonServer = `
+import json, threading, tempfile, socket, base64, struct, zlib, hashlib, os
+os.environ['LANGFUSE_TRACING_ENABLED'] = 'false'
+from pathlib import Path
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+import uvicorn
+import backend.app as api
+def offline_model(messages, **kwargs):
+ if kwargs.get('usage') is not None:
+  kwargs['usage'].update(model='browser-test-model',source='provider',prompt_tokens=300,completion_tokens=132,total_tokens=432)
+ if '商品资料草稿' in messages[0]['content']:
+  return json.dumps({'description':'用于浏览器验证的跨境商品，具体使用条件请向商家确认。',
+   'en':'Browser test item','ja':'ブラウザテスト商品','tags':['测试'],
+   'description_translations':{'en':'A cross-border test item. Confirm usage requirements with the merchant.',
+    'ja':'テスト用の越境商品です。使用条件は販売者にご確認ください。'}},ensure_ascii=False)
+ return '请告诉我你的预算和用途。'
+api.qwen_chat = offline_model
+api.amap_geocode = lambda address: {'上海市浦东新区世纪大道1号': (121.4998,31.2397), '江西省赣州市南康区东山镇': (114.94,25.83)}.get(address)
+api.amap_config = lambda: {'js_key': '', 'security_code': ''}
+# A deterministic answer exists only in this disposable test process.
+api.secrets.choice = lambda seq: 'A' if isinstance(seq,str) else seq[0]
+with tempfile.TemporaryDirectory() as directory:
+ api.DB_PATH = Path(directory) / 'browser.db'
+ api.init_db()
+ # Three distinct local PNG fixtures test decoding and gallery navigation offline.
+ def png(color):
+  def chunk(kind, data):
+   return struct.pack('!I',len(data))+kind+data+struct.pack('!I',zlib.crc32(kind+data))
+  raw=b'\\x89PNG\\r\\n\\x1a\\n'+chunk(b'IHDR',struct.pack('!2I5B',16,16,8,2,0,0,0))
+  raw+=chunk(b'IDAT',zlib.compress((b'\\x00'+bytes(color)*16)*16))+chunk(b'IEND',b'')
+  return 'data:image/png;base64,'+base64.b64encode(raw).decode()
+ conn=api.db()
+ conn.execute('UPDATE products SET images=? WHERE id=1',(json.dumps([png(c) for c in ((36,112,112),(225,156,102),(169,185,202))]),))
+ # Synthetic Taobao snapshots exist only in the disposable test database.
+ for i in range(2):
+  offer=api.TaobaoOffer(title=f'淘宝背包测试样品{i+1}',shop_name='浏览器测试店铺',
+   sku='15L 防水旅行背包',similarity_note='同类背包、容量与材质相似',
+   price_cny=26900+i*1000,sales_text=f'月销{10000-i*1000}+',
+   source_url=f'https://item.taobao.com/item.htm?id={100001+i}',captured_at=api.now())
+  conn.execute('INSERT INTO taobao_comparisons VALUES(?,?,?,?,?)',
+   (1,offer.source_url,offer.model_dump_json(),'USR-MERCHANT',api.now()))
+ conn.commit();conn.close()
+ class Handler(SimpleHTTPRequestHandler):
+  def __init__(self, *args, **kwargs):
+   super().__init__(*args, directory=str(api.ROOT / 'frontend'), **kwargs)
+  def log_message(self, *args): pass
+  def end_headers(self):
+   self.send_header('Cache-Control', 'no-store');super().end_headers()
+ frontend = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+ threading.Thread(target=frontend.serve_forever, daemon=True).start()
+ sock = socket.socket();sock.bind(('127.0.0.1',0))
+ api_port = sock.getsockname()[1]
+ media = api.DB_PATH.parent / 'media';media.mkdir()
+ images = []
+ for i,color in enumerate(((36,112,112),(225,156,102),(169,185,202))):
+  raw = base64.b64decode(png(color).split(',',1)[1])
+  name = hashlib.sha256(raw).hexdigest()+'.png'
+  (media / name).write_bytes(raw)
+  if i == 0: (media / (name+'.ai.json')).write_text('{"origin":"ai_generated"}')
+  images.append(f'http://127.0.0.1:{api_port}/api/v1/media/{name}')
+ conn=api.db()
+ for product_id in range(1,6):
+  conn.execute('UPDATE products SET images=? WHERE id=?',(json.dumps(images),product_id))
+ conn.commit();conn.close()
+ api.app.add_middleware(api.CORSMiddleware, allow_origins=[f'http://127.0.0.1:{frontend.server_port}'], allow_methods=['*'], allow_headers=['*'])
+ server = uvicorn.Server(uvicorn.Config(api.app, log_level='error'))
+ print(json.dumps({'frontend': frontend.server_port, 'api': api_port}),flush=True)
+ server.run(sockets=[sock])
+`;
+const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
+(async()=>{
+  const child=spawn(python,['-u','-c',pythonServer],{cwd:root,stdio:['ignore','pipe','pipe']});
+  let browser;
+  try{
+    const ports=await new Promise((resolve,reject)=>{
+      let output='',errors='';const timer=setTimeout(()=>reject(new Error('Browser test services timed out: '+errors)),15000);
+      child.stderr.on('data',chunk=>errors+=chunk);
+      child.stdout.on('data',chunk=>{output+=chunk;const line=output.split('\n')[0];try{const value=JSON.parse(line);clearTimeout(timer);resolve(value)}catch{}});
+      child.on('exit',code=>{clearTimeout(timer);reject(new Error(`Test service exited ${code}: ${errors}`))});
+    });
+    const api=`http://127.0.0.1:${ports.api}/api/v1`, url=`http://127.0.0.1:${ports.frontend}`;
+    for(let attempt=0;attempt<100;attempt++){try{if((await fetch(api+'/health')).ok)break}catch{}await timeout(30)}
+    browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||chromium.executablePath()});
+    const context=await browser.newContext();const page=await context.newPage();page.setDefaultTimeout(12000);const errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.route('**/app.js',async route=>{const response=await route.fetch();await route.fulfill({response,body:(await response.text()).replace('http://127.0.0.1:8188/api/v1',api)})});
+    await page.goto(url);
+    await page.waitForFunction(()=>state.products.length===54);
+    const visible=async selector=>page.locator(selector).isVisible();
+    async function screenshot(name){
+      if(!process.env.ATLAS_BROWSER_SCREENSHOT_DIR)return;
+      mkdirSync(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,{recursive:true});
+      // Capture native loops as rendered; cancelling/restoring them changes the lifecycle under test.
+      await page.screenshot({path:path.join(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,name+'.png'),animations:'allow'});
+    }
+    assert.equal(await visible('#login-button'),true);assert.equal(await visible('#register-button'),true);assert.equal(await visible('#user-avatar'),false);
+    assert.equal(await visible('[data-view="merchant"]'),false);
+    assert.equal(await visible('[data-view="orders"]'),false);
+    assert.equal(await page.locator('input[name="category"]').count(),25);
+    assert.equal(await page.locator('.topbar #region-select').count(),1);
+    await page.selectOption('#region-select','US');
+    await page.waitForFunction(()=>state.products.length===54&&state.products.every(p=>p.currency==='USD')&&!document.querySelector('#region-select').disabled);
+    assert.equal(await page.locator('html').getAttribute('lang'),'en');
+    assert.equal(await page.locator('[data-view="orders"]').innerText(),'My orders');
+    assert.equal(await page.locator('#search-input').getAttribute('placeholder'),'Try: a lightweight backpack for a short trip to Japan');
+    assert.equal(await page.locator('#product-grid .product-info p').first().innerText(),await page.evaluate(()=>state.products[0].description_translations.en));
+    await screenshot('store-english-desktop');
+    await page.evaluate(()=>showProductDetail(1));await page.waitForSelector('.product-description');
+    await page.selectOption('#region-select','JP');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+    assert.equal(await page.locator('.product-description').innerText(),(await page.evaluate(()=>api('/store/products/1?region=JP&lang=ja'))).data.description);
+    await page.click('#detail-close');await page.selectOption('#region-select','US');
+    await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+    assert.equal(await visible('#modal'),false,'A closed dialog must stay closed when changing market');
+    await page.click('#register-button');await page.fill('#auth-form [name="email"]','keep-on-language-change@example.com');
+    await page.waitForFunction(()=>document.querySelectorAll('.auth-product-thumb img').length===12&&[...document.querySelectorAll('.auth-product-thumb img')].every(image=>image.complete&&image.naturalWidth>0));
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0]?.playState==='running'));
+    const lanePositions=()=>page.locator('.auth-ribbon-track .auth-ribbon-set:first-child').evaluateAll(elements=>elements.map(element=>element.getBoundingClientRect().x));
+    const initialPositions=await lanePositions();await timeout(300);const movedPositions=await lanePositions();
+    assert.ok(movedPositions[0]<initialPositions[0]-2&&movedPositions[1]>initialPositions[1]+2,'Opposing showcase lanes must glide continuously');
+    await page.click('#auth-motion-toggle');assert.equal(await page.locator('#auth-motion-toggle').getAttribute('aria-pressed'),'true');
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations().every(animation=>animation.playState==='paused'&&!animation.pending)));
+    const pausedPositions=await lanePositions();await timeout(150);assert.deepEqual(await lanePositions(),pausedPositions);
+    const seamlessLoops=await page.locator('.auth-ribbon-track').evaluateAll(async tracks=>{
+      const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve)),results=[];
+      for(const [index,track] of tracks.entries()){
+        const animation=track.getAnimations()[0],duration=animation.effect.getTiming().duration;
+        const firstSet=track.children[0],secondSet=track.children[1],reverse=index%2===1;
+        animation.currentTime=0;await frame();
+        const startX=(reverse?secondSet:firstSet).getBoundingClientRect().x;
+        animation.currentTime=duration-1;await frame();
+        const endX=(reverse?firstSet:secondSet).getBoundingClientRect().x;
+        results.push(Math.abs(endX-startX)<1.5);
+      }
+      return results;
+    });
+    assert.ok(seamlessLoops.every(Boolean),'Showcase ribbon wrap-around must align seamlessly with zero jump');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.waitForFunction(()=>document.querySelector('#auth-motion-toggle').disabled);
+    assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations()[0].playState==='paused')),true);
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await page.waitForFunction(()=>!document.querySelector('#auth-motion-toggle').disabled);
+    await page.click('#auth-motion-toggle');
+    assert.equal(await page.locator('#auth-register-tab').getAttribute('aria-pressed'),'true');
+    await page.fill('#auth-form [name="password"]','visible-test-password');
+    await page.click('#toggle-password');assert.equal(await page.locator('[name="password"]').getAttribute('type'),'text');
+    assert.equal(await page.inputValue('[name="password"]'),'visible-test-password');
+    await page.click('#toggle-password');assert.equal(await page.locator('[name="password"]').getAttribute('type'),'password');
+    await screenshot('auth-register-desktop');
+    await page.selectOption('#region-select','JP');
+    await page.waitForFunction(()=>state.lang==='ja'&&!document.querySelector('#region-select').disabled);
+    assert.equal(await page.locator('#auth-content h2').innerText(),'アカウントを作成');
+    assert.equal(await page.inputValue('#auth-form [name="email"]'),'keep-on-language-change@example.com');
+    await page.setViewportSize({width:390,height:844});await screenshot('auth-japanese-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.setViewportSize({width:320,height:760});await screenshot('auth-japanese-320');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    assert.equal(await page.locator('.auth-showcase-stage').evaluate(stage=>{const box=stage.getBoundingClientRect(),story=stage.closest('.auth-story').getBoundingClientRect();return box.left>=story.left-1&&box.right<=story.right+1&&box.bottom<=story.bottom+1}),true);
+    assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations().length===1)),true,'Resizing must retain exactly one animation per showcase lane');
+    assert.equal(await page.locator('#auth-form input:not([type="hidden"])').evaluateAll(inputs=>inputs.every(input=>{const box=input.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth})),true);
+    await page.selectOption('#region-select','CN');
+    await page.waitForFunction(()=>state.lang==='zh'&&!document.querySelector('#region-select').disabled);
+    await page.click('#auth-cancel');await page.setViewportSize({width:1280,height:720});
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0].playState==='paused'));
+    assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations()[0].playState==='paused')),true);
+    await page.waitForSelector('.carousel-slide.active img');
+    assert.equal(await page.locator('.carousel-slide').count(),5);
+    assert.equal(new Set(await page.locator('[data-carousel-product]').evaluateAll(items=>items.map(item=>item.dataset.carouselProduct))).size,5);
+    await page.waitForFunction(()=>[...document.querySelectorAll('.carousel-slide img')].every(img=>img.complete&&img.naturalWidth===16));
+    await page.click('#carousel-pause');await page.evaluate(()=>selectCarousel(0));
+    await page.click('#carousel-next');assert.equal(await page.evaluate(()=>state.carouselIndex),1);
+    await page.click('#carousel-prev');assert.equal(await page.evaluate(()=>state.carouselIndex),0);
+    await page.click('[data-carousel-index="4"]');await page.click('#carousel-next');
+    assert.equal(await page.evaluate(()=>state.carouselIndex),0);
+    await page.mouse.move(1,1);await timeout(2300);
+    assert.equal(await page.evaluate(()=>state.carouselIndex),0);
+    await page.click('#carousel-pause');await page.focus('#search-input');await page.mouse.move(1,1);
+    await page.waitForFunction(()=>state.carouselIndex===1,{},{timeout:3500});
+    await page.click('#carousel-pause');await screenshot('carousel-desktop');
+    await page.evaluate(()=>selectCarousel(0));await timeout(900);
+    const carouselBox=await page.locator('#carousel-viewport').boundingBox();
+    const dragY=carouselBox.y+carouselBox.height/2,dragX=carouselBox.x+carouselBox.width*.75;
+    const beforeDrag=await page.locator('.carousel-slide').first().boundingBox();
+    await page.mouse.move(dragX,dragY);await page.mouse.down();await page.mouse.move(dragX-carouselBox.width*.45,dragY,{steps:10});
+    const duringDrag=await page.locator('.carousel-slide').first().boundingBox();
+    assert.ok(duringDrag.x<beforeDrag.x-100,'Product image must follow the pointer before release');
+    await page.mouse.up();await page.waitForFunction(()=>state.carouselIndex===1);
+    assert.equal(await visible('#modal'),false,'Dragging must not open product details');
+    await page.setViewportSize({width:390,height:844});await screenshot('carousel-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.setViewportSize({width:1280,height:720});
+    await page.fill('#search-input','完全不存在的轮播测试关键词');await page.click('#search-btn');
+    await page.waitForFunction(()=>state.products.length===0);
+    assert.equal(await page.locator('.carousel-slide').count(),5);
+    await page.locator('.carousel-slide.active').click();await page.waitForSelector('#gallery-main');await page.click('#detail-close');
+    await page.click('#clear-filter');await page.waitForFunction(()=>state.products.length===54);
+    await page.click('[data-add="1"]');await page.waitForSelector('#auth-form');
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0].playState==='running'));
+    assert.equal(await page.evaluate(()=>state.cart.length),0);
+    assert.equal(await page.locator('#checkout-form').count(),0);
+    assert.equal(new URL(page.url()).hash,'#auth/login');
+    assert.equal(await visible('#modal'),false);assert.equal(await visible('#store-view'),false);
+    await page.reload();await page.waitForSelector('#auth-form');
+    assert.equal(await page.evaluate(()=>state.view),'auth');
+    await page.click('#auth-cancel');
+    await page.locator('[data-detail="1"] h3').click();await page.waitForSelector('#gallery-main');
+    assert.equal(await page.locator('[data-gallery-index]').count(),3);
+    assert.equal(await page.locator('#gallery-origin').count(),0);
+    assert.equal(await page.locator('[data-detail="1"] .gallery-count').innerText(),'3 张商品图片');
+    await page.waitForFunction(()=>document.querySelector('#gallery-main').naturalWidth===16);
+    const firstImage=await page.locator('#gallery-main').getAttribute('src');
+    await page.click('#gallery-next');assert.equal(await page.locator('#gallery-position').innerText(),'2 / 3');
+    assert.notEqual(await page.locator('#gallery-main').getAttribute('src'),firstImage);
+    await page.click('[data-gallery-index="2"]');assert.equal(await page.locator('#gallery-position').innerText(),'3 / 3');
+    await screenshot('gallery-desktop');
+    await page.setViewportSize({width:390,height:844});await screenshot('gallery-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false);
+    await page.setViewportSize({width:1280,height:720});
+    await page.click('#detail-add');await page.waitForSelector('#auth-form');
+    assert.equal(await page.evaluate(()=>state.cart.length),0);await page.click('#auth-cancel');
+    await page.click('[data-compare="1"]');await page.waitForSelector('.comparison-matrix');
+    assert.equal(await page.locator('.comparison-matrix thead th').count(),4);
+    assert.match(await page.locator('#modal-content').innerText(),/淘宝页面采集数据/);
+    assert.match(await page.locator('.comparison-matrix').innerText(),/月销10000\+/);
+    assert.equal(await page.locator('.comparison-matrix a[href^="https://item.taobao.com/"]').count(),2);
+    await screenshot('comparison-desktop');
+    await page.setViewportSize({width:390,height:844});await screenshot('comparison-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false);
+    await page.setViewportSize({width:1280,height:720});
+    await page.click('#compare-close');
+    await page.click('[data-compare="2"]');await page.waitForSelector('.comparison-empty');
+    assert.match(await page.locator('.comparison-empty').innerText(),/暂无可核验/);
+    await page.click('#compare-close');
+    async function login(email,password,role='consumer'){
+      await page.click('#login-button');await page.fill('#auth-form [name="email"]',email);await page.fill('#auth-form [name="password"]',password);
+      assert.equal(new URL(page.url()).hash,'#auth/login');
+      assert.equal(await visible('#modal'),false);assert.equal(await visible('#store-view'),false);
+      await screenshot('login-desktop');
+      await page.click('#auth-form .primary-btn');
+      await page.waitForFunction(({email,role})=>state.user?.email===email&&state.user?.role===role&&state.memoryReady,{email,role});
+      await page.waitForFunction(()=>document.querySelector('#modal').classList.contains('hidden'));
+      assert.equal(await visible('#login-button'),false);assert.equal(await visible('#register-button'),false);assert.equal(await visible('#user-avatar'),true);
+    }
+    async function logout(){
+      if(await page.locator('#guide-drawer.open').count())await page.click('#close-guide');await page.click('#user-avatar');await page.click('#account-logout');
+      await page.waitForFunction(()=>!state.user);
+      assert.equal(await page.locator('#login-button').isVisible(),true);assert.equal(await page.locator('#register-button').isVisible(),true);
+      assert.equal(await page.locator('#chat-messages').innerText(),'你好！告诉我你想买什么、预算多少、准备寄到哪里？');
+      assert.equal(await page.locator('#orders-list').innerText(),'');
+    }
+    async function chat(text,channel='shopping'){
+      await page.click(channel==='shopping'?'#open-guide':'#open-support');await page.fill('#chat-input',text);await page.click('#chat-form button');
+      await page.waitForFunction(()=>!state.chatBusy&&Boolean(state.conversations[state.chatChannel]));
+      const cards=await page.locator(`[data-chat-messages="${channel}"] .assistant`).last().locator('.mini-product').allTextContents();
+      await page.click('#close-guide');return cards;
+    }
+    await login('demo@example.com','demo1234');
+    for(let i=0;i<8;i++){
+      await page.fill('#search-input',`账号A查询${i}`);await page.click('#search-btn');
+      await page.waitForFunction(q=>state.searchHistory[0]?.query===q,`账号A查询${i}`);
+    }
+    assert.equal(await page.locator('[data-history-query]').count(),7);
+    await page.click('#clear-filter');await page.waitForFunction(()=>state.products.length===54);
+    assert.equal(await visible('[data-view="orders"]'),true);assert.equal(await visible('[data-view="favorites"]'),true);assert.equal(await visible('[data-view="merchant"]'),false);
+    const headphoneCards=await chat('我想买适合通勤的降噪耳机');assert.ok(headphoneCards.some(text=>/耳机/.test(text)),headphoneCards.join('|'));
+    await page.fill('#search-input','不存在的导购链接测试商品');await page.click('#search-btn');
+    await page.waitForFunction(()=>state.products.length===0);
+    await page.click('#open-guide');
+    const recommendation=page.locator('#chat-messages .assistant').last().locator('[data-chat-product]').first();
+    const productHref=await recommendation.getAttribute('href'),productTitle=await recommendation.innerText();
+    assert.match(productHref,/^\/#product\/\d+$/);
+    await screenshot('guide-product-links-desktop');
+    await page.setViewportSize({width:390,height:844});await screenshot('guide-product-links-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await recommendation.click();await page.waitForSelector('.product-detail-facts');
+    assert.equal(await page.locator('#modal-content h2').innerText(),productTitle);
+    assert.equal(await page.evaluate(()=>state.products.length),0,'Recommendation links must work outside the filtered list');
+    await page.click('#detail-close');assert.equal(new URL(page.url()).hash,'#store');
+    await page.setViewportSize({width:1280,height:720});
+    const linked=await context.newPage();linked.on('pageerror',error=>errors.push(error.message));
+    await linked.route('**/app.js',async route=>{const response=await route.fetch();await route.fulfill({response,body:(await response.text()).replace('http://127.0.0.1:8188/api/v1',api)})});
+    await linked.goto(new URL(productHref,url).href);await linked.waitForSelector('.product-detail-facts');
+    assert.equal(await linked.locator('#modal-content h2').innerText(),productTitle);
+    await linked.reload();await linked.waitForSelector('.product-detail-facts');
+    assert.equal(await linked.locator('#modal-content h2').innerText(),productTitle);
+    await linked.goto(url+'/#product/999999');await linked.waitForFunction(()=>document.querySelector('#product-detail-loading')?.textContent==='该商品已下架或不存在。');
+    await linked.close();
+    await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady&&state.products.length===54);
+    await page.click('#open-guide');
+    const restoredLink=page.locator('#chat-messages .assistant').last().locator('[data-chat-product]').first();
+    assert.equal(await restoredLink.getAttribute('href'),productHref);
+    await restoredLink.click();await page.waitForSelector('.product-detail-facts');
+    assert.equal(await page.locator('#modal-content h2').innerText(),productTitle);await page.click('#detail-close');
+    const coffeeCards=await chat('我想找户外咖啡滤杯');assert.ok(coffeeCards.some(text=>/咖啡/.test(text)),coffeeCards.join('|'));
+    assert.deepEqual(await chat('我要退货'),[]);
+    assert.match(await page.locator('#chat-messages .assistant').last().innerText(),/切换到.*售后客服/);
+    assert.deepEqual(await chat('我要退货','support'),[]);
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),/请提供.*订单号/);
+    assert.deepEqual(await chat('999999999999这个是订单号','support'),[]);
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),/未找到编号 999999999999/);
+    const supportCid=await page.evaluate(()=>state.conversations.support);
+    await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady&&state.products.length===54);
+    assert.equal(await page.evaluate(()=>state.conversations.support),supportCid);
+    assert.notEqual(await page.evaluate(()=>state.conversations.shopping),supportCid);
+    for(const message of ['我想要退款','我要退货']){
+      assert.deepEqual(await chat(message,'support'),[]);
+      assert.match(await page.locator('#support-messages .assistant').last().innerText(),/未找到编号 999999999999/);
+    }
+    assert.deepEqual(await chat('改买降噪耳机','support'),[]);
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),/切换到.*商品导购/);
+    assert.ok((await chat('改买降噪耳机')).some(text=>/耳机/.test(text)));
+    await chat('消费者A的私有预算');const consumerCid=await page.evaluate(()=>state.conversations.shopping);
+    await page.click('[data-favorite="1"]');await page.waitForFunction(()=>state.favorites.length===1);
+    await page.click('[data-view="favorites"]');await page.waitForSelector('#favorites-list .product-card');assert.equal(await page.locator('#favorites-list .product-card').count(),1);
+    await page.click('#favorites-view [data-view="store"]');await page.click('[data-add="1"]');await page.click('#open-cart');await page.click('#checkout-cart');
+    await page.fill('#checkout-form [name="address"]','江西省赣州市南康区东山镇');await page.click('#checkout-form .primary-btn');
+    await page.waitForSelector('#orders-list .order-card');const orderId=await page.locator('#orders-list h3').first().innerText();
+    assert.equal((await page.evaluate(id=>api(`/store/orders/${id}/map`),orderId)).data.polyline.length,1);
+    await page.click(`[data-support="${orderId}"]`);await page.waitForFunction(()=>!state.chatBusy);
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),/已付款/);
+    assert.equal(await page.evaluate(()=>state.conversations.support),supportCid);
+    assert.equal(await page.evaluate(()=>state.conversations.shopping),consumerCid);
+    await page.click('#close-guide');
+    assert.deepEqual(await chat('我想要退款','support'),[]);
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),new RegExp(orderId));
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),/申请退货/);
+    await page.click(`[data-return="${orderId}"]`);await page.fill('#return-form textarea','商品尺寸不合适');
+    await page.click('#return-form .primary-btn');await page.waitForSelector('.return-progress');
+    const consumerToken=await page.evaluate(()=>state.token);
+    const returnRows=await (await fetch(api+'/store/returns',{headers:{Authorization:'Bearer '+consumerToken}})).json();
+    const testReturn=returnRows.data.find(item=>item.order_id===orderId);
+    const merchantLogin=await (await fetch(api+'/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'merchant@example.com',password:'merchant1234'})})).json();
+    const rejected=await fetch(api+`/merchant/returns/${testReturn.id}/review`,{method:'PATCH',headers:{'Content-Type':'application/json',Authorization:'Bearer '+merchantLogin.data.token},
+      body:JSON.stringify({decision:'REJECTED',note:'请补充商品情况',expected_version:testReturn.version})});
+    assert.equal(rejected.status,200);
+    await page.evaluate(()=>loadOrders());await page.waitForSelector(`[data-return="${orderId}"]`);
+    await chat('继续','support');
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),/请补充商品情况/);
+    await page.click(`[data-return="${orderId}"]`);await page.waitForSelector('#return-form');await page.click('#return-cancel');
+    await logout();
+    await page.click('#register-button');await page.fill('#auth-form [name="email"]','browser-b@example.com');await page.fill('#auth-form [name="password"]','browserpass123');await page.fill('#auth-form [name="display_name"]','用户B');
+    await page.waitForFunction(()=>Boolean(document.querySelector('[name="captcha_id"]').value));
+    const oldCaptcha=await page.inputValue('[name="captcha_id"]');
+    await page.fill('[name="captcha_code"]','WRONG');await page.click('#auth-form .primary-btn');
+    await page.waitForFunction(id=>document.querySelector('[name="captcha_id"]').value&&document.querySelector('[name="captcha_id"]').value!==id,oldCaptcha);
+    assert.match(await page.locator('#auth-error').innerText(),/验证码错误/);
+    assert.equal(await page.evaluate(()=>state.user),null);
+    assert.equal(await page.inputValue('[name="email"]'),'browser-b@example.com');
+    await screenshot('registration-captcha');
+    await page.fill('[name="captcha_code"]','aaaaaa');await page.click('#auth-form .primary-btn');
+    await page.waitForFunction(()=>state.user?.email==='browser-b@example.com'&&state.memoryReady);
+    assert.equal(await page.locator('[data-history-query]').count(),0);
+    assert.equal(await page.inputValue('#search-input'),'');
+    await page.click('[data-view="orders"]');await page.waitForSelector('#orders-list .empty-state');assert.equal(await page.locator('#orders-list .order-card').count(),0);
+    await page.click('[data-view="favorites"]');await page.waitForSelector('#favorites-list .empty-state');
+    assert.equal((await page.locator('#chat-messages').innerText()).includes('消费者A'),false);
+    await chat('消费者B的私有尺寸');const bCid=await page.evaluate(()=>state.conversations.shopping);assert.notEqual(bCid,consumerCid);
+    await logout();
+    await login('merchant@example.com','merchant1234','merchant');
+    assert.equal(await visible('[data-view="orders"]'),false);assert.equal(await visible('[data-view="favorites"]'),false);assert.equal(await visible('#open-cart'),false);
+    assert.equal(await page.locator('[data-favorite="1"]').isVisible(),false);
+    await chat('商家的私有计划');const merchantCid=await page.evaluate(()=>state.conversations.shopping);assert.notEqual(merchantCid,consumerCid);
+    assert.equal((await page.locator('#chat-messages').innerText()).includes('消费者'),false);
+    await page.click('[data-view="merchant"]');await page.waitForSelector('#merchant-kpis .kpi');
+    assert.equal(await page.locator('[data-merchant-nav]').count(),8);
+    for(const name of ['products','orders','reviews','returns','agents','listing','overview']){
+      await page.click(`[data-merchant-nav="${name}"]`);
+      await page.waitForFunction(name=>state.merchantPage===name,name);
+      assert.equal(await visible(`[data-merchant-page="${name}"]`),true);
+      assert.equal(await page.locator('[data-merchant-page]:visible').count(),1);
+      assert.equal(await page.locator(`[data-merchant-nav="${name}"]`).getAttribute('aria-current'),'page');
+    }
+    await page.click('[data-merchant-nav="data"]');
+    await page.waitForSelector('#product-data-chart canvas');
+    assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].type),'bar');
+    assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].data.reduce((n,x)=>n+x.value,0)),54);
+    const categoryRow=page.locator('#product-data-summary tr').first();
+    await categoryRow.hover();await page.waitForSelector('#product-data-summary tr.highlighted');
+    assert.equal(await categoryRow.evaluate(row=>row.classList.contains('highlighted')),true);
+    assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].emphasis.itemStyle.color),'#106b59');
+    await screenshot('category-highlight-desktop');await page.mouse.move(1,1);
+    for(const [mode,type] of [['bar','bar'],['donut','pie']]){
+      await page.click(`[data-chart-view="${mode}"]`);
+      await page.waitForFunction(type=>productDataChart.getOption().series[0].type===type,type);
+      await timeout(450);
+      assert.equal(await page.evaluate(()=>{
+        const canvas=document.querySelector('#product-data-chart canvas'),data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
+        let painted=0;for(let i=3;i<data.length;i+=4)if(data[i]>0)painted++;return painted>1000;
+      }),true);
+      await screenshot(`merchant-${mode}-desktop`);
+      await page.setViewportSize({width:390,height:844});await timeout(450);await screenshot(`merchant-${mode}-mobile`);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+      await page.setViewportSize({width:1280,height:720});
+    }
+    await page.selectOption('#product-data-metric','favorite_users');
+    assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].data[0].value),1);
+    await page.evaluate(()=>{state.merchantProducts=[];renderProductData()});
+    assert.equal(await visible('#product-data-empty'),true);
+    await page.click('#refresh-merchant');await page.waitForFunction(()=>state.merchantProducts.length===54);
+    assert.equal(await visible('#product-data-empty'),false);
+    await page.selectOption('#product-data-metric','stock');await page.click('[data-chart-view="bar"]');
+    assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].data.reduce((n,x)=>n+x.value,0)),
+      await page.evaluate(()=>state.merchantProducts.reduce((n,x)=>n+x.stock,0)));
+    await page.reload();await page.waitForFunction(()=>state.user?.role==='merchant'&&state.merchantPage==='data'&&state.merchantProducts?.length===54);
+    assert.equal(await visible('[data-merchant-page="data"]'),true);
+    await page.click('[data-merchant-nav="returns"]');await page.click(`[data-return-detail="${testReturn.id}"]`);
+    assert.match(await page.locator('.detail-fields').innerText(),/已拒绝/);
+    assert.match(await page.locator('.detail-fields').innerText(),/请补充商品情况/);await page.click('#record-close');
+    await page.click('[data-merchant-nav="products"]');await page.click('[data-merchant-nav="orders"]');
+    await page.goBack();await page.waitForFunction(()=>state.merchantPage==='products');
+    await page.click('[data-taobao-edit="1"]');await page.waitForSelector('#taobao-form');
+    assert.equal(await page.locator('[data-taobao-item]').count(),3);
+    await page.locator('[data-taobao-item]').first().locator('[name="shop_name"]').fill('更新后的测试店铺 <script>');
+    await page.click('#taobao-form .primary-btn');await page.waitForFunction(()=>document.querySelector('#modal').classList.contains('hidden'));
+    assert.match(await page.locator('#merchant-kpis').innerText(),/收藏用户\s*1人/);
+    await page.click('[data-merchant-nav="orders"]');
+    await page.click(`[data-ship="${orderId}"]`);await page.waitForSelector('#ship-order-form');
+    await page.fill('#ship-order-form [name="carrier"]','顺丰国际');await page.fill('#ship-order-form [name="tracking_number"]','SF2026101300');
+    await page.click('#ship-order-form .primary-btn');await page.waitForSelector(`[data-shipment="${orderId}"]`);
+    assert.match(await page.locator('#merchant-orders').innerText(),/顺丰国际 · SF2026101300/);
+    const answers=['收货地址',true,'已送达'];const dialogHandler=async dialog=>{const answer=answers.shift();if(typeof answer==='boolean'){if(answer)await dialog.accept();else await dialog.dismiss()}else await dialog.accept(answer)};
+    page.on('dialog',dialogHandler);await page.click(`[data-shipment="${orderId}"]`);
+    await page.waitForFunction(()=>!document.querySelector('[data-shipment]'));page.off('dialog',dialogHandler);
+    await logout();await login('demo@example.com','demo1234');
+    assert.deepEqual(await chat('SF2026101300这个是运单号我要退货','support'),[]);
+    assert.match(await page.locator('#support-messages .assistant').last().innerText(),new RegExp(`已通过运单号 SF2026101300.*${orderId}`));
+    await page.click('#open-support');await screenshot('support-desktop');
+    await page.setViewportSize({width:390,height:844});await screenshot('support-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.setViewportSize({width:1280,height:720});await page.click('#close-guide');
+    await page.route('**/map/config',route=>route.fulfill({json:{data:{js_key:'offline-test',security_code:''}}}));
+    await page.evaluate(()=>{
+      window.__mapOverlays={curves:[],markers:[]};
+      window.AMap={
+        Map:class{setFitView(){window.__mapOverlays.fitted=true}},
+        BezierCurve:class{constructor(options){window.__mapOverlays.curves.push(options.path)}},
+        Marker:class{constructor(options){window.__mapOverlays.markers.push({position:options.position,title:options.title})}}
+      };
+    });
+    await page.evaluate(id=>showTimeline(id),orderId);
+    await page.waitForFunction(()=>window.__mapOverlays.fitted);
+    const overlays=await page.evaluate(()=>window.__mapOverlays);
+    assert.deepEqual(overlays.curves[0][0],[[121.4998,31.2397]]);
+    assert.deepEqual(overlays.curves[0].at(-1).at(-1),[114.94,25.83]);
+    assert.equal(overlays.curves[0].at(-1).length,2,'Two-point routes must include a curve control point');
+    assert.ok(overlays.markers.some(marker=>marker.title==='收货地址'&&marker.position[0]===114.94));
+    assert.match(await page.locator('#map-notice').innerText(),/非承运商真实行驶轨迹/);
+    await page.click('#timeline-close');await page.unroute('**/map/config');await page.evaluate(()=>delete window.AMap);
+    await page.click('[data-compare="1"]');await page.waitForSelector('.comparison-matrix');
+    assert.match(await page.locator('.comparison-matrix').innerText(),/更新后的测试店铺 <script>/);
+    assert.equal(await page.locator('.comparison-matrix script').count(),0);await page.click('#compare-close');
+    assert.equal(await page.evaluate(()=>state.conversations.shopping),consumerCid);
+    assert.match(await page.locator('#chat-messages').innerText(),/消费者A/);assert.doesNotMatch(await page.locator('#chat-messages').innerText(),/商家的|消费者B/);
+    await page.click('[data-view="orders"]');await page.waitForSelector('[data-review-order]');await page.click(`[data-review-order="${orderId}"]`);
+    await page.fill('#order-review-form textarea','商品很好 <script>window.__xss=1</script>');await page.click('#order-review-form .primary-btn');await page.waitForSelector('.order-review');
+    assert.match(await page.locator('.order-review').innerText(),/<script>/);assert.equal(await page.evaluate(()=>window.__xss),undefined);
+    await logout();await login('merchant@example.com','merchant1234','merchant');await page.click('[data-view="merchant"]');await page.click('[data-merchant-nav="reviews"]');await page.waitForSelector('[data-review-reply]');
+    await page.click(`[data-review-reply="${orderId}"]`);await page.fill('#review-reply-form textarea','感谢评价，欢迎再次选购。');await page.click('#review-reply-form .primary-btn');await page.waitForSelector('#merchant-reviews .review-reply');
+    await page.click(`[data-review-detail="${orderId}"]`);
+    assert.match(await page.locator('.detail-fields').innerText(),/感谢评价/);
+    assert.match(await page.locator('.detail-fields').innerText(),/<script>/);
+    assert.equal(await page.locator('.detail-fields script').count(),0);
+    await screenshot('review-detail-desktop');await page.click('#record-close');
+    await logout();await login('demo@example.com','demo1234');await page.click('[data-view="orders"]');await page.waitForSelector('#orders-list .review-reply');
+    assert.match(await page.locator('#orders-list .review-reply').innerText(),/感谢评价/);
+    await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady&&state.favorites.length===1);
+    assert.equal(await page.locator('[data-history-query]').count(),7);
+    await page.click('#clear-search-history');await page.waitForFunction(()=>state.searchHistory.length===0);
+    await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady);
+    assert.equal(await page.locator('[data-history-query]').count(),0);
+    await page.click('[data-view="favorites"]');await page.waitForSelector('[data-fav-remove]');await page.click('[data-fav-remove="1"]');await page.waitForSelector('#favorites-list .empty-state');
+    // A delayed response must never restore a logged-out account's chat.
+    let release,seen;const delayed=new Promise(resolve=>seen=resolve), gate=new Promise(resolve=>release=resolve);
+    await page.route('**/store/agent/chat',async route=>{const response=await route.fetch();seen();await gate;await route.fulfill({response}).catch(()=>{})});
+    await page.click('#open-guide');await page.fill('#chat-input','迟到的消费者A消息');await page.click('#chat-form button');await delayed;
+    await logout();await login('browser-b@example.com','browserpass123');release();
+    await page.waitForFunction(()=>state.memoryReady);await timeout(100);
+    assert.doesNotMatch(await page.locator('#chat-messages').innerText(),/消费者A|商家的/);
+    assert.match(await page.locator('#chat-messages').innerText(),/消费者B/);
+    assert.equal(await page.evaluate(()=>state.conversations.shopping),bCid);
+    // The second tab must adopt identity changes without token ping-pong.
+    const second=await context.newPage();second.on('pageerror',error=>errors.push(error.message));
+    await second.route('**/app.js',async route=>{const response=await route.fetch();await route.fulfill({response,body:(await response.text()).replace('http://127.0.0.1:8188/api/v1',api)})});
+    await second.goto(url);await second.waitForFunction(()=>state.user?.email==='browser-b@example.com'&&state.memoryReady);
+    await logout();await second.waitForFunction(()=>!state.user);
+    await login('merchant@example.com','merchant1234','merchant');
+    await second.waitForFunction(()=>state.user?.role==='merchant'&&state.memoryReady);
+    assert.equal(await second.evaluate(()=>state.conversations.shopping),merchantCid);
+    assert.doesNotMatch(await second.locator('#chat-messages').innerText(),/消费者A|消费者B/);
+    await page.evaluate(()=>switchView('orders'));assert.equal(await page.evaluate(()=>state.view),'store');
+    await logout();await second.waitForFunction(()=>!state.user);await second.close();
+    await login('demo@example.com','demo1234');
+    await page.evaluate(()=>switchView('merchant'));assert.equal(await page.evaluate(()=>state.view),'store');
+    // A revoked session must clear the already-rendered private view.
+    const expiredToken=await page.evaluate(()=>state.token);
+    await fetch(api+'/auth/logout',{method:'POST',headers:{Authorization:'Bearer '+expiredToken}});
+    await page.click('[data-view="orders"]');await page.waitForFunction(()=>!state.user);
+    assert.equal(await page.locator('#orders-list').innerText(),'');
+    assert.doesNotMatch(await page.locator('#chat-messages').innerText(),/消费者A/);
+    assert.equal(await visible('[data-view="merchant"]'),false);
+    await page.click('#auth-cancel');await login('browser-b@example.com','browserpass123');
+    await page.unroute('**/store/agent/chat');
+    // Login is required before adding; only selected lines are checked out.
+    await logout();await page.waitForFunction(()=>state.products.length===54);
+    await page.click('[data-add="1"]');await page.waitForSelector('#auth-form');
+    assert.equal(await page.evaluate(()=>state.cart.length),0);
+    await page.fill('#auth-form [name="email"]','browser-b@example.com');await page.fill('#auth-form [name="password"]','browserpass123');await page.click('#auth-form .primary-btn');
+    await page.waitForFunction(()=>state.user?.email==='browser-b@example.com'&&state.memoryReady&&state.products.length===54);
+    await page.click('[data-add="1"]');await page.waitForFunction(()=>state.cart.length===1);
+    await page.click('[data-add="2"]');await page.waitForFunction(()=>state.cart.length===2);await page.click('#open-cart');
+    await page.uncheck('[data-cart-select="2"]');await page.click('#checkout-cart');
+    await page.waitForSelector('#checkout-form');await page.fill('#checkout-form [name="address"]','上海市浦东新区世纪大道12号');await page.click('#checkout-form .primary-btn');
+    await page.waitForSelector('#orders-list .order-card');
+    assert.deepEqual(await page.evaluate(()=>state.cart.map(item=>item.product_id)),[2]);
+    assert.match(await page.locator('#orders-list').innerText(),/轻量防水旅行背包/);
+    assert.doesNotMatch(await page.locator('#orders-list').innerText(),/模块化收纳旅行箱/);
+    assert.deepEqual(errors,[]);
+    await page.setViewportSize({width:390,height:844});await page.click('[data-view="favorites"]');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false);
+    if(process.env.ATLAS_BROWSER_SCREENSHOT_DIR){mkdirSync(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,{recursive:true});await page.screenshot({path:path.join(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,'consumer-mobile.png'),fullPage:true});await page.setViewportSize({width:1440,height:1000});await page.click('#favorites-view [data-view="store"]');await page.screenshot({path:path.join(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,'consumer-store.png')})}
+    await logout();await page.setViewportSize({width:390,height:844});
+    assert.equal(await visible('#login-button'),true);assert.equal(await visible('#register-button'),true);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false);
+    await page.click('#register-button');await page.waitForSelector('#auth-form [name="display_name"]');
+    assert.equal(new URL(page.url()).hash,'#auth/register');
+    await page.reload();await page.waitForSelector('#auth-form [name="display_name"]');
+    await page.waitForFunction(()=>document.querySelector('#captcha-image').naturalWidth>0);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await screenshot('registration-mobile');await page.click('#auth-cancel');
+    if(process.env.ATLAS_BROWSER_SCREENSHOT_DIR){await page.screenshot({path:path.join(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,'guest-mobile.png')});await page.setViewportSize({width:1440,height:1000});await page.screenshot({path:path.join(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,'guest-store.png')})}
+    await page.goto(url+'/#merchant/data');await page.waitForSelector('#auth-form');
+    await page.reload();await page.waitForSelector('#auth-form');
+    await page.fill('#auth-form [name="email"]','merchant@example.com');await page.fill('#auth-form [name="password"]','merchant1234');
+    await page.click('#auth-form .primary-btn');
+    await page.waitForFunction(()=>state.user?.role==='merchant'&&state.view==='merchant'&&state.merchantPage==='data'&&state.merchantProducts?.length===54);
+    assert.equal(await visible('#product-data-chart'),true);
+    // New uploads, draft review and token details use the same real browser/API path.
+    await page.click('[data-merchant-nav="products"]');await page.click('#catalog-add');
+    const gallery=await page.evaluate(()=>state.merchantProducts.find(p=>p.id===1).images);
+    const uploads=await Promise.all(gallery.map(async (image,index)=>({name:`view-${index}.png`,mimeType:'image/png',buffer:Buffer.from(await (await fetch(image)).arrayBuffer())})));
+    await page.setInputFiles('#catalog-form [name="image_files"]',[uploads[0]]);
+    async function dropImages(form,items){
+      await page.locator(`${form} .image-dropzone`).evaluate((zone,items)=>{
+        const transfer=new DataTransfer();
+        for(const item of items)transfer.items.add(new File([Uint8Array.from(atob(item.base64),c=>c.charCodeAt(0))],item.name,{type:item.mimeType,lastModified:123}));
+        zone.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));
+      },items.map(item=>({...item,buffer:undefined,base64:item.buffer.toString('base64')})));
+    }
+    await dropImages('#catalog-form',uploads.slice(1));
+    assert.equal(await page.locator('#catalog-form .image-preview').count(),3);
+    await page.click('#catalog-form [data-remove-image="1"]');
+    assert.equal(await page.locator('#catalog-form .image-preview').count(),2);
+    await page.setInputFiles('#catalog-form [name="image_files"]',[uploads[1]]);
+    assert.equal(await page.locator('#catalog-form .image-preview').count(),3);
+    await page.setInputFiles('#catalog-form [name="image_files"]',[{name:'bad.txt',mimeType:'text/plain',buffer:Buffer.from('not an image')}]);
+    assert.equal(await page.locator('#catalog-form .image-preview').count(),3);
+    assert.match(await page.locator('#catalog-form .image-error').innerText(),/仅支持/);
+    await page.setInputFiles('#catalog-form [name="image_files"]',[]);
+    await page.fill('#catalog-form [name="title"]','图片拖放验证商品');
+    await page.fill('#catalog-form [name="description"]','这是图片拖放验证商品的中文说明。');
+    await page.fill('#catalog-form [name="en"]','Uploaded image item');await page.fill('#catalog-form [name="ja"]','画像アップロード商品');
+    await page.fill('#catalog-form [name="description_en"]','A product description to validate uploaded images.');
+    await page.fill('#catalog-form [name="description_ja"]','画像アップロードを検証するための商品説明です。');
+    await screenshot('upload-desktop');
+    await page.click('#catalog-form .primary-btn');await page.waitForFunction(()=>state.merchantProducts.length===55);
+    const uploaded=await page.evaluate(()=>state.merchantProducts.find(p=>p.title_zh==='图片拖放验证商品'));
+    assert.equal(uploaded.images.length,3);
+    await page.click(`[data-catalog-edit="${uploaded.id}"]`);
+    assert.equal(await page.inputValue('#catalog-form [name="description_en"]'),'A product description to validate uploaded images.');
+    await page.click('#catalog-cancel');
+    await page.click('[data-merchant-nav="listing"]');await page.click('#open-listing');
+    await dropImages('#listing-form',uploads);
+    assert.equal(await page.locator('#listing-form .image-preview').count(),3);
+    await page.setViewportSize({width:390,height:844});await screenshot('upload-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.setViewportSize({width:1280,height:720});
+    await page.click('#listing-form .primary-btn');await page.waitForSelector('[data-draft-copy]');
+    const copyForm=page.locator('[data-draft-copy]').first();
+    assert.equal(await copyForm.locator('[name="title_en"]').inputValue(),'Browser test item');
+    assert.match(await copyForm.locator('[name="description_ja"]').inputValue(),/越境商品/);
+    await copyForm.locator('[name="description_en"]').fill('Reviewed English copy from the merchant before publication.');
+    await screenshot('listing-three-languages-desktop');
+    await copyForm.locator('.primary-btn').click();await page.waitForFunction(()=>state.merchantProducts.length===56);
+    const published=await page.evaluate(()=>state.merchantProducts.find(p=>p.translations.en==='Browser test item'));
+    assert.equal(published.description_translations.en,'Reviewed English copy from the merchant before publication.');
+    await page.reload();await page.waitForFunction(()=>state.user?.role==='merchant'&&state.merchantProducts?.length===56);
+    assert.equal(await page.locator('[data-draft-copy] [name="description_en"]').inputValue(),'Reviewed English copy from the merchant before publication.');
+    await page.click('[data-merchant-nav="agents"]');await page.waitForSelector('[data-run-detail]');
+    assert.match(await page.locator('#agent-metrics').innerText(),/平均耗时/);
+    assert.match(await page.locator('#agent-metrics').innerText(),/P95 耗时/);
+    assert.match(await page.locator('#agent-metrics').innerText(),/Langfuse 未启用/);
+    await page.locator('#agent-metrics').scrollIntoViewIfNeeded();
+    await screenshot('agent-monitoring-desktop');
+    await page.locator('[data-run-detail]').first().click();await page.waitForSelector('.detail-fields');
+    assert.match(await page.locator('.detail-fields').innerText(),/432/);
+    assert.match(await page.locator('.detail-fields').innerText(),/browser-test-model/);
+    await screenshot('agent-token-details-desktop');await page.click('#record-close');
+    const returnLogin=await (await fetch(api+'/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'demo@example.com',password:'demo1234'})})).json();
+    const secondReturnResponse=await fetch(api+`/store/orders/${orderId}/returns`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+returnLogin.data.token},body:JSON.stringify({email:'demo@example.com',reason:'补充说明后申请退货'})});
+    assert.equal(secondReturnResponse.status,200);
+    const secondReturns=await page.evaluate(()=>api('/merchant/returns'));
+    const secondReturn=secondReturns.data.find(item=>item.order_id===orderId&&item.status==='REQUESTED');
+    await page.evaluate(item=>api(`/merchant/returns/${item.id}/review`,{method:'PATCH',body:JSON.stringify({decision:'APPROVED',note:'已核实同意退货',expected_version:item.version})}),secondReturn);
+    await page.evaluate(item=>api(`/merchant/returns/${item.id}/refund`,{method:'POST',body:JSON.stringify({restock:true,note:'退款及库存回补完成',expected_version:item.version+1})}),secondReturn);
+    await page.evaluate(()=>loadMerchant());await page.click('[data-merchant-nav="returns"]');
+    await page.click(`[data-return-detail="${secondReturn.id}"]`);
+    assert.match(await page.locator('.detail-fields').innerText(),/已退款/);
+    assert.match(await page.locator('.detail-fields').innerText(),/RF-/);
+    assert.match(await page.locator('.detail-fields').innerText(),/退款及库存回补完成/);
+    await screenshot('refund-detail-desktop');await page.click('#record-close');
+    await page.click('[data-merchant-nav="agents"]');
+    await page.selectOption('#region-select','US');await page.waitForFunction(()=>state.lang==='en'&&!document.querySelector('#region-select').disabled);
+    assert.equal(await page.locator('#merchant-page-title').innerText(),'Agent activity');
+    await page.click('[data-merchant-nav="data"]');await page.waitForSelector('#product-data-chart canvas');
+    assert.equal(await page.evaluate(()=>productDataChart.getOption().yAxis[0].data.some(name=>/[\u4e00-\u9fff]/.test(name))),false);
+    await screenshot('merchant-english-desktop');
+    await page.selectOption('#region-select','JP');await page.waitForFunction(()=>state.lang==='ja'&&!document.querySelector('#region-select').disabled);
+    assert.equal(await page.locator('#merchant-page-title').innerText(),'商品データ');
+    await page.setViewportSize({width:390,height:844});
+    await page.waitForFunction(()=>productDataChart.getWidth()===document.querySelector('#product-data-chart').clientWidth);
+    await screenshot('merchant-japanese-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,
+      JSON.stringify(await page.evaluate(()=>[...document.querySelectorAll('body *')].filter(el=>{
+        const box=el.getBoundingClientRect();return box.width&&box.right>innerWidth+1;
+      }).map(el=>({tag:el.tagName,id:el.id,cls:el.className,right:el.getBoundingClientRect().right})).slice(0,20))));
+    await page.click('[data-merchant-nav="agents"]');
+    await page.locator('#agent-metrics').scrollIntoViewIfNeeded();
+    await screenshot('agent-monitoring-japanese-mobile');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.selectOption('#region-select','CN');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+    await logout();await login('demo@example.com','demo1234');await page.click('[data-view="orders"]');
+    const refundedOrder=page.locator('.order-card').filter({has:page.locator(`[data-support="${orderId}"]`)});
+    await refundedOrder.waitFor();
+    assert.match(await refundedOrder.locator('.return-progress').innerText(),/已退款/);
+    assert.doesNotMatch(await refundedOrder.locator('.return-progress').innerText(),/已拒绝/);
+    await screenshot('consumer-refunded-mobile');
+    assert.deepEqual(errors,[]);
+    console.log('Browser regression passed: linked guide recommendations outside search results, history links after reload, product deep links in a new tab and after refresh, unavailable product notice, standalone auth routes and refresh, CAPTCHA, 2-second autoplay and pointer-following drag without accidental clicks, isolated guide/support sessions and reload, exact owned tracking lookup, delivered map endpoint and Bezier controls, eight workbench routes, chart pixels, gallery, comparison, private search, roles, cart/order, favorites, review/reply, stale responses, cross-tab identity, revoked sessions and mobile layout.');
+  }finally{if(browser)await browser.close();child.kill('SIGTERM')}
+})().catch(error=>{console.error(error);process.exitCode=1});

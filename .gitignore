@@ -5,5 +5,7 @@ __pycache__/
 .backups/
 data/*.db
 data/*.db-*
+data/media/
 .venv/
 .env
+.env.langfuse

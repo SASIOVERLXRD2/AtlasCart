@@ -2,3 +2,6 @@ fastapi==0.128.0
 uvicorn==0.39.0
 pydantic==2.13.5
 httpx>=0.27
+pillow>=11.3
+captcha==0.7.1
+langfuse==4.18.0

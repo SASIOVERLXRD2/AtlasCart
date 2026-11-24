@@ -57,13 +57,27 @@ def list_returns(conn, user_id=None):
         FROM returns r JOIN orders o ON o.id=r.order_id
         LEFT JOIN refunds f ON f.return_id=r.id'''
     rows = conn.execute(query + (' WHERE o.user_id=?' if user_id else '') +
-                        ' ORDER BY r.created_at DESC, r.id DESC', (user_id,) if user_id else ()).fetchall()
+                        ' ORDER BY r.created_at DESC, r.rowid DESC', (user_id,) if user_id else ()).fetchall()
     return [{**dict(row), 'items': json.loads(row['items'])} for row in rows]
 
 
 def event(conn, order_id, status, title, detail, timestamp):
     conn.execute('INSERT INTO shipment_events(order_id,status,title,detail,created_at) VALUES(?,?,?,?,?)',
                  (order_id, status, title, detail, timestamp))
+
+
+def ineligible_reason(conn, order, timestamp):
+    """Use the same eligibility rules for guidance and actual submission."""
+    if order['status'] not in {'PAID', 'SHIPPED', 'COMPLETED'}:
+        return '当前订单状态不支持退货'
+    if order['status'] == 'COMPLETED':
+        completed = conn.execute("SELECT created_at FROM shipment_events WHERE order_id=? AND status='COMPLETED' ORDER BY id LIMIT 1", (order['id'],)).fetchone()
+        delivered_at = datetime.fromisoformat(completed['created_at'] if completed else order['updated_at'])
+        if delivered_at.tzinfo is None:
+            delivered_at = delivered_at.replace(tzinfo=timezone.utc)
+        if datetime.fromisoformat(timestamp) > delivered_at + timedelta(days=7):
+            return '订单已超过签收后 7 天的退货申请期限'
+    return None
 
 
 def request_return(conn, user, order_id, reason, timestamp):
@@ -74,15 +88,8 @@ def request_return(conn, user, order_id, reason, timestamp):
     order = conn.execute('SELECT * FROM orders WHERE id=? AND user_id=?', (order_id, user['id'])).fetchone()
     if not order:
         raise HTTPException(404, '订单不存在')
-    if order['status'] not in {'PAID', 'SHIPPED', 'COMPLETED'}:
-        raise HTTPException(409, '当前订单状态不支持退货')
-    if order['status'] == 'COMPLETED':
-        completed = conn.execute("SELECT created_at FROM shipment_events WHERE order_id=? AND status='COMPLETED' ORDER BY id LIMIT 1", (order_id,)).fetchone()
-        delivered_at = datetime.fromisoformat(completed['created_at'] if completed else order['updated_at'])
-        if delivered_at.tzinfo is None:
-            delivered_at = delivered_at.replace(tzinfo=timezone.utc)
-        if datetime.fromisoformat(timestamp) > delivered_at + timedelta(days=7):
-            raise HTTPException(409, '订单已超过签收后 7 天的退货申请期限')
+    if error := ineligible_reason(conn, order, timestamp):
+        raise HTTPException(409, error)
     if conn.execute("SELECT 1 FROM returns WHERE order_id=? AND status IN ('REQUESTED','APPROVED','REFUNDED')", (order_id,)).fetchone():
         raise HTTPException(409, '该订单已有处理中或已退款的退货申请')
     return_id = 'RET-' + uuid.uuid4().hex[:8].upper()
