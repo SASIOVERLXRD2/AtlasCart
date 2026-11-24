@@ -1,4 +1,4 @@
-"""Small, dependency-free adapters for Qwen and AMap.
+"""Small adapters for Qwen and AMap.
 
 Keys are deliberately read only from the environment.  Empty keys keep the
 demo deterministic, which also makes local tests independent from a network.
@@ -6,12 +6,15 @@ demo deterministic, which also makes local tests independent from a network.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
 import os
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+import httpx
 
 from backend import observability
 
@@ -44,6 +47,7 @@ AMAP_WEB_KEY = os.getenv("AMAP_WEB_KEY") or os.getenv("AMAP_KEY", "")
 AMAP_JS_KEY = os.getenv("AMAP_JS_KEY", "")
 AMAP_SECURITY_CODE = os.getenv("AMAP_SECURITY_CODE", "")
 SHIP_FROM_ADDRESS = os.getenv("SHIP_FROM_ADDRESS", "上海市浦东新区世纪大道1号")
+TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
 def runtime_revision() -> str:
@@ -79,14 +83,7 @@ def qwen_chat(messages: list[dict[str, str]], *, temperature: float = 0.2, usage
         try:
             with urlopen(request, timeout=LLM_TIMEOUT) as response:
                 payload = json.loads(response.read().decode("utf-8"))
-            counts = payload.get("usage")
-            if not isinstance(counts, dict):
-                counts = {}
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                value = counts.get(key)
-                usage[key] = value if type(value) is int and value >= 0 else None
-            usage["source"] = "provider" if all(usage[key] is not None for key in ("prompt_tokens", "completion_tokens", "total_tokens")) else "unreported"
-            usage["model"] = payload.get("model") or QWEN_MODEL
+            usage.update(qwen_usage(payload))
             text = payload["choices"][0]["message"]["content"]
             result = text.strip() if isinstance(text, str) else None
             if generation is not None:
@@ -104,6 +101,52 @@ def qwen_chat(messages: list[dict[str, str]], *, temperature: float = 0.2, usage
             if generation is not None:
                 generation.update(level="ERROR", status_message=type(exc).__name__, metadata={"usage_source": "unavailable"})
             return None
+
+
+def qwen_usage(payload):
+    counts = payload.get("usage")
+    if not isinstance(counts, dict):
+        counts = {}
+    usage = {key: counts.get(key) if type(counts.get(key)) is int and counts[key] >= 0 else None for key in TOKEN_FIELDS}
+    model = payload.get("model")
+    return {
+        **usage, "model": model if isinstance(model, str) and model else QWEN_MODEL,
+        "source": "provider" if all(value is not None for value in usage.values()) else "unreported",
+    }
+
+
+async def qwen_tool_turn(client, messages, tools, *, remaining):
+    timeout = min(LLM_TIMEOUT, remaining)
+    body = {"model": QWEN_MODEL, "messages": messages, "tools": tools,
+            "parallel_tool_calls": False, "enable_thinking": False, "temperature": 0, "max_tokens": 512}
+    with observability.observation(name="qwen.bundle", as_type="generation", model=QWEN_MODEL) as generation:
+        try:
+            async def complete():
+                response = await client.post(QWEN_BASE_URL.rstrip("/") + "/chat/completions", json=body,
+                                             headers={"Authorization": f"Bearer {QWEN_API_KEY}"},
+                                             timeout=timeout)
+                response.raise_for_status()
+                return response.json()
+
+            payload = await asyncio.wait_for(complete(), timeout)
+            usage = qwen_usage(payload)
+            message = payload["choices"][0]["message"]
+            if not isinstance(message, dict):
+                raise ValueError("Invalid assistant message")
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            outcome = "timeout"
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            outcome = "unavailable"
+        else:
+            if generation is not None:
+                generation.update(model=usage["model"],
+                                  usage_details={name: usage[key] for name, key in zip(
+                                      ("input", "output", "total"), TOKEN_FIELDS) if usage[key] is not None},
+                                  metadata={"usage_source": usage["source"]})
+            return message, usage, None
+        if generation is not None:
+            generation.update(level="ERROR", status_message=outcome, metadata={"usage_source": "unavailable"})
+        return None, None, outcome
 
 
 def amap_geocode(address: str) -> tuple[float, float] | None:

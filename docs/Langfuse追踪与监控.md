@@ -58,12 +58,14 @@ docker compose --env-file .env.langfuse -f compose.langfuse.yml down
 | `customer_service` | agent | 售后单轮根观察、职责边界或本人订单查询 |
 | `product_listing` | agent | 上架草稿生成，保留人工审核边界 |
 | `catalog.retrieve` | retriever | 真实目录规模、命中商品 ID、检索来源 |
+| `search_products` / `quote_bundle` | tool | 组单实际检索与计价的耗时、工具校验或整组报价核验结果 |
 | `support.lookup` | tool | 本人订单及售后只读查询的实际耗时 |
 | `qwen.chat` | generation | 模型、temperature、实际 token、调用失败 |
+| `qwen.bundle` | generation | 组单模型每轮实际 token 和请求状态 |
 
 每轮独立 trace；登录用户使用服务端验证的用户 ID 及 `conversation_id` 关联用户和会话，导购与售后使用不同会话。匿名导购不虚构持久会话，不从账号对象添加邮箱、地址，不记录认证 token 或 API 密钥。开启正文后用户自己在消息中填写的个人信息也会随消息上传。上架不是聊天，不虚构会话 ID。
 
-提示词来自现有业务代码，版本标签为 `shopping-catalog-v1`、`support-rules-v1`、`listing-copy-v1`，应用版本为现有 `BUILD_ID`。正文开启时可以检查实际模型 messages、模型原始输出与应用最终答复；未迁移到 Langfuse Prompt Management，不创建未经验证的远程提示词依赖。修改提示词时同步修改对应版本标签。
+提示词来自现有业务代码，版本标签为 `shopping-catalog-bundle-v1`、`support-rules-v1`、`listing-copy-v1`，应用版本为 `BUILD_ID`。组单观察只记录工具状态、核验结果及用量，正文和模型原文不会导出。其他分支在正文采集开启时可检查实际模型请求、模型原始输出和应用最终答复。修改提示词时同步修改对应版本标签。
 
 新运行保存 `langfuse_trace_id`、`latency_ms`、`strategy` 到 SQLite。旧表启动时增加可空列，旧记录不补造追踪和耗时。`latency_ms` 从进入 Agent 处理（权限和会话读取后）计至写入运行记录前，Langfuse 根观察同时覆盖会话消息保存及结果更新。
 
@@ -85,7 +87,7 @@ docker compose --env-file .env.langfuse -f compose.langfuse.yml down
 | `langfuse.state` | disabled / unconfigured / configured；configured 仅指配置完成，不表示远端已收到 |
 | `langfuse.capture_content` | 当前正文采集开关 |
 
-纯规则和未实际调用模型的兜底为 0 token；提供方未报告或请求失败为未知。此处不估算模型费用，Langfuse 费用面板需有相应模型价格配置。代码固定的 confidence 表示系统自报置信度，不是质量评判分数。
+纯规则和未实际调用模型的兜底为 0 token。组单将各模型轮次已报告的用量汇总；任一轮未报告的字段为未知，后续请求失败时可保留此前成功轮次的用量，运行状态仍为 `unavailable`。工作台的模型用量按运行汇总，各次请求在 Langfuse 生成节点分别可查。Langfuse 费用面板需配置对应模型价格。`confidence` 表示系统自报置信度。
 
 消费者给本人运行提交的反馈在 SQLite 提交成功后同步为 `user_rating`（NUMERIC，1–5）和 `user_helpful`（BOOLEAN，0/1），通过保存的 trace ID 关联原追踪。评分 ID 由运行编号与评分名称确定；无远端 trace 的历史记录不创建悬空分数。原来的本人归属、重复反馈 409、商家不能反馈等校验保持有效。
 

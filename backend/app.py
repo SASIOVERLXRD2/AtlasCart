@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import base64
 import hashlib
@@ -22,9 +23,10 @@ from fastapi.responses import FileResponse
 from captcha.image import ImageCaptcha
 from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator, model_validator
 
-from backend import returns as returns_service
+from backend import bundle, returns as returns_service
 from backend import support as support_service
 from backend import observability
+from backend.checkout import CartItemIn
 from backend.seed import seed_products, translate_demo_descriptions
 from backend.market import TaobaoOffer, TaobaoOffersIn, sales_value
 from backend.guide import retrieve as retrieve_guide_products, apply_constraints as guide_constraints
@@ -61,10 +63,6 @@ REGIONS = {
 }
 RATES = {"CNY": 1, "USD": 0.14, "JPY": 21.8}
 CURRENCY_MINOR_UNITS = {"CNY": 100, "USD": 100, "JPY": 1}
-
-class CartItemIn(BaseModel):
-    product_id: StrictInt = Field(gt=0)
-    quantity: StrictInt = Field(ge=1, le=20)
 
 class CartIn(BaseModel):
     items: list[CartItemIn] = Field(max_length=100)
@@ -1492,12 +1490,15 @@ def run_agent_chat(request: Request, payload: AgentIn, *, channel="shopping"):
         conversation_id, history, recalled = open_conversation(user_id, payload.conversation_id, payload.message, channel)
     elif payload.conversation_id:
         raise HTTPException(401, "请登录后继续历史会话")
+    trace_input = {"message": payload.message, "region": region, "language": lang}
     with observability.agent_run(
         "customer_service" if channel == "support" else "shopping_guide",
         user_id=user_id, session_id=conversation_id,
-        input={"message": payload.message, "region": region, "language": lang},
+        input=trace_input if channel == "support" else None,
     ) as span:
         result = respond_agent_chat(payload, channel, user, conversation_id, history, recalled)
+        if span is not None and channel == "shopping" and result["data"]["retrieval_source"] != "bundle":
+            span.update(input=observability.content(trace_input))
         observability.finish_agent(span, result["data"])
         return result
 
@@ -1543,6 +1544,9 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
     shopping_history = [turn for turn in history if not turn["metadata"].get("scope_boundary")]
     recalled = [turn for turn in recalled if not turn["metadata"].get("scope_boundary") and not support_service.explicit_intent(turn["content"])]
     catalog = list_products(region, lang)["data"]
+    previous_bundle = shopping_history[-1]["metadata"].get("bundle_status") if shopping_history else None
+    if bundle.is_bundle(payload.message, catalog) or (previous_bundle and bundle.FOLLOW_UP.search(payload.message.strip())):
+        return respond_bundle(payload, user_id, conversation_id, shopping_history, catalog, previous_bundle)
     usage = None
     with observability.observation(name="catalog.retrieve", as_type="retriever") as retrieval:
         products, q, retrieval_source = retrieve_guide_products(payload.message, catalog, shopping_history)
@@ -1608,6 +1612,56 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
         save_conversation_turn(conversation_id, user_id, payload.message, message, {**state, "run_id": run_id, "products": [item["id"] for item in products]})
     return {"data":{"message":message,"intent":{"type":"shopping","query":q,"region":region,"language":lang},"retrieval_source":retrieval_source,"strategy":strategy,"products":products,"trace":trace,"run_id":run_id,"confidence":confidence,"conversation_id":conversation_id,"channel":channel,"memory":{"history_turns":len(history)//2,"recalled_turns":len(recalled)}}}
 
+
+def respond_bundle(payload, user_id, conversation_id, history, catalog, previous_bundle):
+    lang, region = payload.language, payload.region
+    currencies = {code: market["currency"] for code, market in REGIONS.items()}
+    policy, issue = bundle.parse_policy(payload.message, region, currencies, CURRENCY_MINOR_UNITS, catalog)
+    if previous_bundle and policy and policy.budget is None and len(policy.required) == 1:
+        issue = "requirements"
+    quote, products, usage = None, [], None
+    if issue:
+        status, strategy = "clarification", "direct"
+        trace = [f"requirements: {issue}"]
+    else:
+        region = policy.region
+        if region != payload.region:
+            catalog = list_products(region, lang)["data"]
+        outcome, answer, usage, steps = asyncio.run(bundle.recommend(policy, currencies[region], catalog, calculate))
+        if outcome in {"unavailable", "timeout"}:
+            usage["source"] = "unavailable"
+        trace = ["requirements: confirmed", *steps, f"bundle: {outcome}"]
+        status, issue = ("degraded", outcome) if outcome in {"no_key", "timeout", "unavailable"} else (outcome, None)
+        strategy = "local_fallback" if status == "degraded" else "qwen"
+        if answer:
+            quote, quoted_products = answer
+            products = [{**product, "title": product["translations"].get(lang, product["title_zh"])}
+                        for product in quoted_products]
+    messages = {
+        "verified": ("下列组合符合必选条件，预计到手价已核验。", "This bundle meets the required conditions. The estimated landed total is verified.", "必須条件を満たす組み合わせです。送料・税込みの見積もりを確認しました。"),
+        "not_found": ("本次未找到符合全部条件的组合。可调整偏好后重试。", "I couldn't verify a bundle that meets every requirement. Try adjusting your preferences.", "すべての条件を満たす組み合わせを確認できませんでした。希望条件を変えて再試行できます。"),
+        "degraded": ("已切换到本地模式，暂时无法核验整组报价。可单独查询商品价格或库存。", "Local fallback: a complete bundle quote could not be verified. You can still check individual prices or stock.", "ローカルモードのため、一括見積もりを確認できません。個別の価格や在庫は検索できます。"),
+        "destination": ("请确认一个收货目的地，并重述整组需求。", "Confirm one shipping destination and restate your full request.", "配送先を一つ指定して、ご希望の組み合わせをもう一度入力してください。"),
+        "currency": ("预算币种与收货市场不一致。请按目的地币种重述整组预算和必选商品。", "Your budget currency differs from the shipping market. Restate your budget in the destination currency and list the required items.", "予算と配送先の通貨が異なります。配送先の通貨で予算と必須商品を指定してください。"),
+        "budget": ("请重述整组需求，并给出一个明确的最高预算。", "Restate the full request with a single maximum budget.", "組み合わせの希望と予算の上限をもう一度指定してください。"),
+        "requirements": ("请重述整组需求，用逗号分开商品名称、数量和预算，并标明哪些必选、哪些只是优先。", "Restate the full request, separating item names, quantities and budget with commas. Mark required items and preferences.", "商品名、数量、予算を読点で区切り、必須商品と希望商品を指定してください。"),
+    }
+    message = messages[issue if status == "clarification" else status][{"en": 1, "ja": 2}.get(lang, 0)]
+    confidence = 0.92 if quote else 0.65
+    run_id = log_agent_run("shopping_guide", payload.message, message, trace, confidence, user_id, conversation_id,
+                           usage=usage, strategy=strategy)
+    if user_id and conversation_id:
+        save_conversation_turn(conversation_id, user_id, payload.message, message, {
+            "business_intent": "shopping", "order_id": None, "run_id": run_id,
+            "products": [product["id"] for product in products], "bundle_quote": quote, "bundle_status": status,
+        })
+    return {"data": {"message": message, "intent": {"type": "shopping", "query": "", "region": region, "language": lang},
+                     "retrieval_source": "bundle", "strategy": strategy, "bundle_status": status, "bundle_issue": issue,
+                     "bundle_quote": quote, "products": products, "trace": trace, "run_id": run_id,
+                     "confidence": confidence, "conversation_id": conversation_id, "channel": "shopping",
+                     "memory": {"history_turns": len(history)//2, "recalled_turns": 0}}}
+
+
 @app.post("/api/v1/store/agent/support")
 def support_chat(request: Request, payload: SupportIn):
     user = require_user(request, ("consumer",));
@@ -1648,6 +1702,9 @@ def get_agent_conversation(request: Request, conversation_id: str, region: str =
             f"SELECT * FROM products WHERE status='ACTIVE' AND id IN ({placeholders})", tuple(product_ids))}
     for message in messages:
         message["products"] = [products[pid] for pid in message["metadata"].get("products", []) if pid in products] if message["role"] == "assistant" else []
+        quote = message["metadata"].get("bundle_quote")
+        if quote:
+            message["bundle_quote"] = quote
     conn.close()
     return {"data": {**dict(conversation), "messages": messages}}
 

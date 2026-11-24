@@ -16,7 +16,7 @@ _client: Langfuse | None = None
 _state = "disabled"
 _started_at: ContextVar[float | None] = ContextVar("agent_started_at", default=None)
 PROMPT_VERSIONS = {
-    "shopping_guide": "shopping-catalog-v1",
+    "shopping_guide": "shopping-catalog-bundle-v1",
     "customer_service": "support-rules-v1",
     "product_listing": "listing-copy-v1",
 }
@@ -89,16 +89,17 @@ def finish_agent(span, data: dict) -> None:
     if span is None:
         return
     strategy = data.get("strategy", data.get("generation_source", "direct"))
+    capture = status()["capture_content"] and data.get("retrieval_source") != "bundle"
     span.update(
-        output=content({**{key: data[key] for key in (
+        output={**{key: data[key] for key in (
             "message", "description", "translations", "description_translations"
         ) if key in data}, "products": [
             {key: item[key] for key in ("id", "title", "price", "currency", "stock")}
             for item in data.get("products", [])
-        ]}),
+        ]} if capture else None,
         metadata={
             "run_id": data["run_id"], "strategy": strategy,
-            "content_captured": str(status()["capture_content"]).lower(),
+            "content_captured": str(capture).lower(),
             "retrieval_source": data.get("retrieval_source"),
             "self_reported_confidence": data.get("confidence"),
             "product_ids": [item["id"] for item in data.get("products", [])],

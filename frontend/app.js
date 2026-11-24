@@ -261,10 +261,11 @@ function openGuide(channel='shopping'){
 }
 function chatMessages(channel=state.chatChannel){return $(`[data-chat-messages="${channel}"]`)}
 function addChat(text,who='user',channel=state.chatChannel){const m=chatMessages(channel);const d=document.createElement('div');d.className=`chat ${who}`;if(who==='user'||!localeText[text])d.setAttribute('data-user-content','');d.textContent=text;m.appendChild(d);m.scrollTop=m.scrollHeight;return d}
-function appendChatProducts(container,products){
+function appendChatProducts(container,products,quote){
   if(!products.length)return;
   const cards=document.createElement('div');cards.className='chat-products';
-  cards.innerHTML=products.map(p=>`<div class="mini-product"><div><a href="${escapeHtml(p.url)}" data-chat-product="${p.id}">${escapeHtml(p.title)}</a><br><small>${money(p.price,p.currency)}</small></div><button class="${state.user?.role==='merchant'?'hidden':''}" data-chat-add="${p.id}">加入</button></div>`).join('');
+  const quantities=new Map(quote?.items.map(item=>[item.product_id,item.quantity]));
+  cards.innerHTML=products.map(p=>`<div class="mini-product"><div><a href="${escapeHtml(p.url)}" data-chat-product="${p.id}">${escapeHtml(p.title)}</a>${quantities.has(p.id)?` × ${quantities.get(p.id)}`:''}<br><small>${money(p.price,p.currency)}</small></div><button class="${state.user?.role==='merchant'?'hidden':''}" data-chat-add="${p.id}">加入</button></div>`).join('');
   container.appendChild(cards);
   $$('[data-chat-product]',cards).forEach(link=>link.onclick=event=>{
     if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
@@ -272,6 +273,17 @@ function appendChatProducts(container,products){
     if(location.hash===link.hash)routeProduct();else location.hash=link.hash;
   });
   $$('[data-chat-add]',cards).forEach(button=>button.onclick=()=>addCart(Number(button.dataset.chatAdd)));
+}
+function appendBundleQuote(container,quote,historical=false){
+  if(!quote)return;
+  const market=t({CN:'中国大陆',US:'美国',JP:'日本'}[quote.region]);
+  const heading=document.createElement('div');heading.className='chat-quote-market';
+  heading.textContent=`${market} · ${quote.currency}`;
+  const summary=document.createElement('dl');summary.className='chat-quote';
+  const totalLabel=historical?'历史到手价':'预计到手价';
+  const amounts=[['商品小计',quote.subtotal],['运费',quote.shipping],['预计税费',quote.tax],[totalLabel,quote.total]];
+  summary.innerHTML=amounts.map(([label,value])=>`<div><dt>${t(label)}</dt><dd>${money(value,quote.currency)}</dd></div>`).join('');
+  container.append(heading,summary);
 }
 async function restoreConversation(channel){
   if(!state.user)return;
@@ -288,7 +300,8 @@ async function restoreConversation(channel){
       chatMessages(channel).innerHTML='';
       result.data.messages.forEach(message=>{
         const container=addChat(message.content,message.role==='user'?'user':'assistant',channel);
-        appendChatProducts(container,message.products);
+        appendChatProducts(container,message.products,message.bundle_quote);
+        appendBundleQuote(container,message.bundle_quote,true);
       });
       localStorage.setItem(`atlas_conversation_${state.user.id}_${channel}`,state.conversations[channel]);
     }
@@ -322,7 +335,8 @@ async function chat(text,orderId){
     const d=document.createElement('div');d.className='chat assistant';
     const strategyLabel=r.data.strategy==='qwen'?'千问模型':r.data.strategy==='direct'?'规则直答':'本地兜底';
     d.textContent=r.data.message;
-    appendChatProducts(d,r.data.products);
+    appendChatProducts(d,r.data.products,r.data.bundle_quote);
+    appendBundleQuote(d,r.data.bundle_quote);
     const trace=document.createElement('small');trace.className='agent-trace';
     trace.textContent=`✓ 处理方式：${strategyLabel} · ${r.data.trace.join(' · ')}`;d.appendChild(trace);
     chatMessages(channel).appendChild(d);

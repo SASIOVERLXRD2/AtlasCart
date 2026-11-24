@@ -218,6 +218,7 @@ const localeText = {
   '购物车':['Cart','カート'],'购物车还是空的，先去发现一些商品吧。':['Your cart is empty. Explore the shop.','カートは空です。商品をご覧ください。'],'去逛逛':['Explore shop','商品を見る'],
   '全选':['Select all','すべて選択'],'未选择':['Not selected','未選択'],'移除':['Remove','削除'],'请至少选择一件商品后再结算。':['Select at least one item to check out.','注文する商品を選択してください。'],
   '选中商品小计':['Subtotal','商品小計'],'预计税费':['Estimated tax','税金の目安'],'到手价':['Total','合計'],'填写收货信息':['Checkout','お届け先を入力'],
+  '商品小计':['Items subtotal','商品小計'],'运费':['Shipping','送料'],'预计到手价':['Estimated landed total','送料・税込み合計'],'历史到手价':['Previous landed estimate','前回の送料・税込み見積もり'],
   '确认收货信息':['Delivery details','お届け先確認'],'收货人':['Recipient','受取人'],'收货地址':['Delivery address','お届け先住所'],'请输入收货地址':['Enter delivery address','お届け先住所を入力'],
   '返回购物车':['Back to cart','カートに戻る'],'确认下单（模拟）':['Place order (demo)','注文する（デモ）'],
   '女装':["Women's clothing",'レディース'],'男装':["Men's clothing",'メンズ'],'鞋靴':['Shoes','シューズ'],'箱包':['Bags','バッグ'],

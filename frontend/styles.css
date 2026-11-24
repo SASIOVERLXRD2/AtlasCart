@@ -114,10 +114,16 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{ou
 .chat-channels button{flex:1;padding:9px;border-radius:6px;font-size:12px}
 .chat-channels button[aria-pressed=true]{background:var(--mint);color:var(--teal);font-weight:700}
 .chat-form input{min-width:0}
+.toast{pointer-events:none}
 .mini-product>div{min-width:0}
 .mini-product a{color:var(--teal);text-underline-offset:3px;overflow-wrap:anywhere}
 .mini-product button{flex-shrink:0;margin-left:8px}
 .agent-trace{display:block;color:#759;margin-top:8px}
+.chat-quote{display:grid;gap:4px;margin:4px 0 0;font-size:12px}
+.chat-quote>div{display:flex;justify-content:space-between;gap:8px}
+.chat-quote dd{margin:0;text-align:right}
+.chat-quote-market{margin:10px 0 0;padding-top:8px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+.chat-quote>div:last-child{font-weight:800}
 body.auth-screen .main-nav,body.auth-screen .top-actions{display:none}
 body.auth-screen .drawer{display:none}
 body.auth-screen .topbar{position:relative}

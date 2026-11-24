@@ -12,7 +12,9 @@ os.environ['LANGFUSE_TRACING_ENABLED'] = 'false'
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 import uvicorn
+import httpx
 import backend.app as api
+from backend import integrations
 def offline_model(messages, **kwargs):
  if kwargs.get('usage') is not None:
   kwargs['usage'].update(model='browser-test-model',source='provider',prompt_tokens=300,completion_tokens=132,total_tokens=432)
@@ -23,6 +25,19 @@ def offline_model(messages, **kwargs):
     'ja':'テスト用の越境商品です。使用条件は販売者にご確認ください。'}},ensure_ascii=False)
  return '请告诉我你的预算和用途。'
 api.qwen_chat = offline_model
+integrations.QWEN_API_KEY = 'browser-test-key'
+async def bundle_model(self, url, *, json, **kwargs):
+ tool_rounds = [message for message in json['messages'] if message['role']=='tool']
+ if not tool_rounds:
+  name, arguments = 'search_products', {'queries':['背包','耳机','出差配件']}
+ else:
+  name, arguments = 'quote_bundle', {'items':[{'product_id':i,'quantity':1} for i in (1,5 if len(tool_rounds)==1 else 3)]}
+ import json as serializer
+ return httpx.Response(200, request=httpx.Request('POST',url), json={
+  'model':'browser-test-model','choices':[{'message':{'role':'assistant','content':None,'tool_calls':[
+   {'id':f'call-{len(tool_rounds)}','type':'function','function':{'name':name,'arguments':serializer.dumps(arguments)}}]}}],
+  'usage':{'prompt_tokens':10,'completion_tokens':5,'total_tokens':15}})
+httpx.AsyncClient.post = bundle_model
 api.amap_geocode = lambda address: {'上海市浦东新区世纪大道1号': (121.4998,31.2397), '江西省赣州市南康区东山镇': (114.94,25.83)}.get(address)
 api.amap_config = lambda: {'js_key': '', 'security_code': ''}
 # A deterministic answer exists only in this disposable test process.
@@ -90,6 +105,7 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     for(let attempt=0;attempt<100;attempt++){try{if((await fetch(api+'/health')).ok)break}catch{}await timeout(30)}
     browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||chromium.executablePath()});
     const context=await browser.newContext();const page=await context.newPage();page.setDefaultTimeout(12000);const errors=[];
+    await context.route(/^https:\/\/fonts\.(?:googleapis|gstatic)\.com\//,route=>route.abort());
     page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/app.js',async route=>{const response=await route.fetch();await route.fulfill({response,body:(await response.text()).replace('http://127.0.0.1:8188/api/v1',api)})});
     await page.goto(url);
@@ -269,6 +285,29 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await page.locator('[data-history-query]').count(),7);
     await page.click('#clear-filter');await page.waitForFunction(()=>state.products.length===54);
     assert.equal(await visible('[data-view="orders"]'),true);assert.equal(await visible('[data-view="favorites"]'),true);assert.equal(await visible('[data-view="merchant"]'),false);
+    await chat('寄美国、$100 含运税，背包必选、耳机优先、一件出差配件');
+    await page.click('#open-guide');
+    const bundleMessage=page.locator('#chat-messages .assistant').last();
+    const preview=await page.evaluate(()=>api('/store/cart/preview',{method:'POST',body:JSON.stringify({region:'US',items:[{product_id:1,quantity:1},{product_id:3,quantity:1}]})}));
+    const quotedTotal=await page.evaluate(total=>money(total,'USD'),preview.data.total);
+    assert.deepEqual(await bundleMessage.locator('[data-chat-product]').evaluateAll(links=>links.map(link=>link.dataset.chatProduct)),['1','3']);
+    assert.equal(await bundleMessage.locator('.chat-quote dd').last().innerText(),quotedTotal);
+    assert.match(await bundleMessage.locator('.chat-quote-market').innerText(),/美国.*USD/);
+    assert.equal(await page.evaluate(()=>state.cart.length),0);
+    const drawerSettled=()=>page.waitForFunction(()=>Math.abs(document.querySelector('#guide-drawer').getBoundingClientRect().right-innerWidth)<1);
+    await drawerSettled();
+    await screenshot('guide-bundle-desktop');
+    await page.setViewportSize({width:390,height:844});
+    await drawerSettled();
+    assert.equal(await bundleMessage.evaluate(node=>node.scrollWidth>node.clientWidth),false);
+    await page.locator('#chat-input').click();
+    assert.equal(await page.locator('#chat-input').evaluate(input=>input.getBoundingClientRect().bottom<=innerHeight),true);
+    await screenshot('guide-bundle-mobile');
+    await page.setViewportSize({width:1280,height:720});
+    await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady);
+    await page.click('#open-guide');
+    assert.equal(await page.locator('#chat-messages .chat-quote dt').last().innerText(),'历史到手价');
+    await page.click('#close-guide');
     const headphoneCards=await chat('我想买适合通勤的降噪耳机');assert.ok(headphoneCards.some(text=>/耳机/.test(text)),headphoneCards.join('|'));
     await page.fill('#search-input','不存在的导购链接测试商品');await page.click('#search-btn');
     await page.waitForFunction(()=>state.products.length===0);

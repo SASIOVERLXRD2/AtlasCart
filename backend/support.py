@@ -12,10 +12,17 @@ SUPPORT_INTENTS = (
 )
 SHOPPING = re.compile(r"(?<!不)(?:想|要|改|准备|打算|重新|再)买|选购|挑选|推荐|想找|^\s*买(?!了)|買いたい|おすすめ|探して|\b(?:buy|shop|recommend)\b", re.I)
 ORDER_ID = re.compile(r"(?<![a-z0-9])(?:CB-\d{4}-[a-z0-9]+|[a-z]{0,8}-?\d{6,}[a-z]{0,4})(?![a-z0-9])", re.I)
+SHIPPING_PRICE = re.compile(
+    r"运费\s*(?:[和及与+、]\s*)?税费|(?:含|包含)[运税]+(?:费)?|运费|配送费|税费|含税|包邮|送料(?:込み|込)?|税込(?:み)?|"
+    r"\b(?:including|includes?|with|incl\.?)\s+(?:shipping|delivery|tax(?:es)?)(?:\s+and\s+(?:shipping|delivery|tax(?:es)?))?\b|"
+    r"\b(?:shipping|delivery|tax(?:es)?)(?:\s+and\s+(?:shipping|delivery|tax(?:es)?))?"
+    r"\s+(?:included|costs?|fees?)\b|\blanded (?:cost|price)\b", re.I,
+)
 
 
 def explicit_intent(text):
     text = re.sub(r"(?:不(?:想|要|用)?|取消)(?:退货|退款|退钱)了?", "", text)
+    text = SHIPPING_PRICE.sub(" ", text)
     return next((intent for intent, pattern in SUPPORT_INTENTS if re.search(pattern, text, re.I)), None)
 
 

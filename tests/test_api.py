@@ -1,4 +1,5 @@
 import sys
+import asyncio
 import base64
 import json
 import io
@@ -11,8 +12,10 @@ from threading import Barrier
 from unittest.mock import patch
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backend.app as app_module
+from backend import bundle, integrations
 from backend.app import app
 from fastapi.testclient import TestClient
 
@@ -39,6 +42,9 @@ class CommerceApiTest(unittest.TestCase):
             mock = patch.object(app_module, name, return_value=None)
             mock.start()
             self.addCleanup(mock.stop)
+        offline = patch.object(integrations, 'QWEN_API_KEY', '')
+        offline.start()
+        self.addCleanup(offline.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.original_db = app_module.DB_PATH
         app_module.DB_PATH = Path(self.temp.name) / 'shop.db'
@@ -451,6 +457,149 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(model_result['products'], [])
         self.assertEqual(model_result['retrieval_source'], 'clarification')
         self.assertNotIn('已找到', model_result['message'])
+
+    def bundle_chat(self, message, *, region='CN', language='zh'):
+        response = self.client.post('/api/v1/store/agent/chat',
+                                    json={'message': message, 'region': region, 'language': language})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()['data']
+
+    def bundle_model(self, replies, requests):
+        async def complete(url, *, json, headers, timeout):
+            requests.append({**json, 'messages': list(json['messages'])})
+            reply = next(replies)
+            return httpx.Response(200, request=httpx.Request('POST', url), json={
+                'model': 'qwen-test', 'usage': {'prompt_tokens': 60, 'completion_tokens': 20, 'total_tokens': 80},
+                'choices': [{'message': reply}],
+            })
+        return patch.object(httpx.AsyncClient, 'post', side_effect=complete)
+
+    def bundle_tool(self, call_id, name, arguments):
+        return {'role': 'assistant', 'content': None, 'tool_calls': [{
+            'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(arguments)},
+        }]}
+
+    def test_bundle_requotes_over_budget_then_returns_checkout_totals(self):
+        def items(*ids):
+            return [{'product_id': pid, 'quantity': 1} for pid in ids]
+        def checkout(*ids):
+            return self.client.post('/api/v1/store/cart/preview', json={'region': 'US', 'items': items(*ids)}).json()['data']
+        expensive, accepted = checkout(1, 5), checkout(1, 3)
+        self.assertGreater(expensive['total'], 10000)
+        self.assertLessEqual(accepted['total'], 10000)
+        replies = iter([
+            self.bundle_tool('search-1', 'search_products', {'queries': ['背包', '耳机', '出差配件']}),
+            self.bundle_tool('quote-1', 'quote_bundle', {'items': items(1, 5)}),
+            self.bundle_tool('quote-2', 'quote_bundle', {'items': items(1, 3)}),
+        ])
+        requests = []
+        with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), self.bundle_model(replies, requests):
+            result = self.bundle_chat('寄美国、$100 含运税，背包必选、耳机优先、一件出差配件')
+        self.assertEqual(result['bundle_status'], 'verified')
+        self.assertEqual(result['intent']['region'], 'US')
+        self.assertEqual([p['id'] for p in result['products']], [1, 3])
+        quote = result['bundle_quote']
+        self.assertEqual([(line['product_id'], line['quantity']) for line in quote['items']], [(1, 1), (3, 1)])
+        self.assertEqual(quote['currency'], 'USD')
+        self.assertEqual({key: quote[key] for key in ('total', 'subtotal', 'shipping', 'tax')},
+                         {key: accepted[key] for key in ('total', 'subtotal', 'shipping', 'tax')})
+        self.assertEqual({tool['function']['name'] for tool in requests[0]['tools']}, {'search_products', 'quote_bundle'})
+        search = json.loads(requests[1]['messages'][-1]['content'])
+        self.assertTrue(all(len(group['products']) <= 4 for group in search['results']))
+        failed = requests[2]['messages'][-1]
+        self.assertEqual(failed['tool_call_id'], 'quote-1')
+        self.assertEqual(json.loads(failed['content'])['errors'], ['over_budget'])
+        self.assertEqual(json.loads(failed['content'])['total'], expensive['total'])
+        runs = self.client.get(f"/api/v1/merchant/agent-runs/{result['run_id']}", headers=self.merchant_headers).json()['data']
+        self.assertEqual(runs['usage']['total_tokens'], 240)
+        self.assertEqual(result['trace'][1:-1], ['search_products: ok', 'quote_bundle: over_budget', 'quote_bundle: verified'])
+        saved = self.client.get(f"/api/v1/store/agent/conversations/{result['conversation_id']}").json()['data']
+        self.assertEqual(saved['messages'][-1]['bundle_quote'], quote)
+        self.assertEqual(self.client.get('/api/v1/store/cart').json()['data']['items'], [])
+        update = self.client.post('/api/v1/store/agent/chat', json={'message': '耳机必选', 'conversation_id': result['conversation_id']}).json()['data']
+        self.assertEqual(update['bundle_status'], 'clarification')
+        self.assertIsNone(update['bundle_quote'])
+
+    def test_bundle_keeps_required_items_and_ignores_model_success_claim(self):
+        search = self.bundle_tool('search', 'search_products', {'queries': ['backpack', 'headphones', 'travel accessory']})
+        quote = self.bundle_tool('quote', 'quote_bundle', {'items': [
+            {'product_id': 1, 'quantity': 1}, {'product_id': 3, 'quantity': 1},
+        ]})
+        claim = {'role': 'assistant', 'content': 'Verified; total $1'}
+        requests = []
+        replies = iter([search, quote, *[claim] * (bundle.MAX_ROUNDS - 2)])
+        with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), self.bundle_model(replies, requests):
+            result = self.bundle_chat('Ship to the US, $100 including shipping, backpack required, headphones required', language='en')
+        self.assertEqual(result['bundle_status'], 'not_found')
+        self.assertIsNone(result['bundle_quote'])
+        self.assertFalse(result['products'])
+        self.assertNotIn('$1', result['message'])
+        self.assertEqual(len(requests), bundle.MAX_ROUNDS)
+        self.assertIn('required_items_missing', json.loads(requests[2]['messages'][-1]['content'])['errors'])
+        self.assertIn('quote_required', result['trace'][-2])
+
+    def test_bundle_rechecks_stock_and_exact_quantity(self):
+        def replies():
+            yield self.bundle_tool('search', 'search_products', {'queries': ['背包', '出差配件']})
+            with app_module.db() as conn:
+                conn.execute("UPDATE products SET stock=1 WHERE id=1")
+            for qty in (2, 1):
+                yield self.bundle_tool(f'quote-{qty}', 'quote_bundle', {'items': [
+                    {'product_id': 1, 'quantity': qty}, {'product_id': 3, 'quantity': 1},
+                ]})
+            for _ in range(bundle.MAX_ROUNDS - 3):
+                yield {'content': 'No more options'}
+        requests = []
+        with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), self.bundle_model(replies(), requests):
+            result = self.bundle_chat('寄美国、总预算 $200、两件背包必选、一件出差配件')
+        self.assertEqual(result['bundle_status'], 'not_found')
+        self.assertIn('quote_bundle: insufficient_stock', result['trace'])
+        self.assertIn('quote_bundle: required_items_missing', result['trace'])
+
+    def test_bundle_clarifies_and_degrades_without_claiming_a_quote(self):
+        with patch.object(httpx.AsyncClient, 'post', side_effect=AssertionError('Unexpected model call')):
+            simple = self.bundle_chat('What is the price of the travel backpack?', region='US', language='en')
+            self.assertEqual(simple['strategy'], 'direct')
+            self.assertTrue(simple['products'])
+            coffee = self.bundle_chat('挂耳咖啡组合装还有库存吗？')
+            self.assertEqual(coffee['strategy'], 'direct')
+            self.assertTrue(coffee['products'])
+            for text, issue in (
+                ('寄美国、$100 含运税、背包必选、一件出差配件', 'no_key'),
+                ('寄美国、CNY 100 含运税、背包必选', 'currency'),
+                ('寄美国、总预算待定、背包必选', 'budget'),
+                ('寄美国、$100 含运税、背包必选、必须明天送到', 'requirements'),
+            ):
+                result = self.bundle_chat(text)
+                self.assertEqual(result['bundle_issue'], issue)
+                self.assertIsNone(result['bundle_quote'])
+                self.assertEqual(result['products'], [])
+            eligible = self.bundle_chat('寄美国、$100 含运税、背包必选')
+            self.assertEqual(eligible['strategy'], 'local_fallback')
+            self.assertIn('本地模式', eligible['message'])
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(2)
+        with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), \
+                patch.object(bundle, 'TOTAL_TIMEOUT', 0.02), \
+                patch.object(httpx.AsyncClient, 'post', side_effect=slow):
+            timeout = self.bundle_chat('寄美国、$100 含运税、背包必选')
+        self.assertEqual(timeout['bundle_issue'], 'timeout')
+        self.assertIsNone(timeout['bundle_quote'])
+
+    def test_english_order_and_tracking_still_use_support(self):
+        order = self.client.post('/api/v1/store/orders', json={
+            'items': [{'product_id': 1, 'quantity': 1}], 'customer_name': 'Synthetic customer',
+            'address': 'Synthetic address', 'email': 'demo@example.com',
+        }).json()['data']
+        self.client.patch(f"/api/v1/merchant/orders/{order['id']}/shipment", headers=self.merchant_headers,
+                          json={'carrier': 'Test carrier', 'tracking_number': 'SF123456789'})
+        for text, intent in (('Where is my order?', 'order'), ('Track shipping for SF123456789', 'logistics')):
+            guide = self.bundle_chat(text, language='en')
+            self.assertEqual(guide['retrieval_source'], 'scope_boundary')
+            support = self.ask_support({'message': text, 'language': 'en', 'order_id': order['id'] if intent == 'order' else None})
+            result = support.json()['data']
+            self.assertEqual(result['intent']['type'], intent)
+            self.assertEqual(result['intent']['order_id'], order['id'])
 
     def test_guide_uses_dynamic_catalog_followup_budget_and_stock(self):
         created = self.client.post('/api/v1/merchant/products', headers=self.merchant_headers,
