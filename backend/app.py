@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator, m
 from backend import bundle, returns as returns_service
 from backend import support as support_service
 from backend import observability
-from backend.checkout import CartItemIn, parse_budget
+from backend.checkout import CURRENCY_MINOR_UNITS, CartItemIn, parse_budget
 from backend.seed import seed_products, translate_demo_descriptions
 from backend.market import TaobaoOffer, TaobaoOffersIn, sales_value
 from backend.guide import retrieve as retrieve_guide_products, apply_constraints as guide_constraints, open_budget_terms, positive_query
@@ -63,7 +63,6 @@ REGIONS = {
     "JP": {"name": "日本", "currency": "JPY", "symbol": "¥", "lang": "ja", "shipping": 1500},
 }
 RATES = {"CNY": 1, "USD": 0.14, "JPY": 21.8}
-CURRENCY_MINOR_UNITS = {"CNY": 100, "USD": 100, "JPY": 1}
 FREE_SHIPPING_MINIMUM = {"CN": 50000, "US": 12000, "JP": 18000}
 
 class CartIn(BaseModel):
@@ -1578,7 +1577,7 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
     if bundle.is_request(query, subjects) or bundle_followup:
         return respond_bundle(payload, user_id, conversation_id, history, catalog, active_bundle, budget_revision)
     usage = None
-    open_budget = None if shipping_question else open_budget_terms(text)
+    open_budget = None if shipping_question else open_budget_terms(query)
     budget_issue = None
     with observability.observation(name="catalog.retrieve", as_type="retriever") as retrieval:
         if open_budget:
@@ -1586,8 +1585,7 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
             amount, markers = open_budget
             budget_minor, budget_issue = parse_budget(amount, markers, currency, CURRENCY_MINOR_UNITS[currency])
             products, q, retrieval_source = [], "", "open_budget"
-            # Ordinary follow-ups still read the existing major-unit history field.
-            budget = float(amount) if budget_minor is not None else None
+            budget = amount if budget_minor is not None else None
             recalled, shopping_history = [], []
         else:
             products, q, retrieval_source, budget = retrieve_guide_products(text, catalog, shopping_history)
@@ -1626,6 +1624,7 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
             instructions += f"本轮需要预算内的单品备选，可跨类目推荐。每件 price 上限 {budget_minor} {currency}（最小货币单位），不是合计预算，不含运税。"
             trace = ["识别独立选购预算", "按单品上限筛选可售目录"]
         else:
+            available = guide_constraints(query, available, budget)
             recalled = [
                 turn for turn in recalled if not turn["metadata"].get("scope_boundary")
                 and turn["metadata"].get("retrieval_source") not in {"bundle", "shipping_rules"}
@@ -1638,7 +1637,7 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
             {"role": "system", "content": instructions},
             *[{"role": turn["role"], "content": turn["content"]} for turn in recalled[-4:]],
             *[{"role": turn["role"], "content": turn["content"]} for turn in shopping_history[-8:]],
-            {"role": "user", "content": f"用户：{payload.message}\n当前可售商品目录（price为币种最小单位）：{catalog_text}"},
+            {"role": "user", "content": f"用户：{query if query != text else payload.message}\n当前可售商品目录（price为币种最小单位）：{catalog_text}"},
         ], usage=usage)
         generated = _json_object(llm_message)
         ids = generated.get("product_ids", [])
@@ -1647,11 +1646,9 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
         by_id = {item["id"]: item for item in available}
         # Model IDs are untrusted: hydrate only actual, currently saleable records.
         products = [by_id[pid] for pid in dict.fromkeys(pid for pid in ids if type(pid) is int and pid in by_id)]
-        if not open_budget:
-            if not products and not generated:
-                # A plain-text fallback is still resolved through the local catalog.
-                products, q, _, _ = retrieve_guide_products(llm_message or payload.message, catalog, [])
-            products = guide_constraints(text, products, budget)
+        if not open_budget and not products and not generated:
+            # Plain-text model output may name products, but cannot supply a budget.
+            products, q, _, _ = retrieve_guide_products(llm_message or query, available, [], read_budget=False)
         retrieval_source = "model_catalog" if products else "clarification"
         if llm_message:
             trace += ["千问选择目录商品", "验证商品ID、库存和预算" if products else "没有已核验的推荐：返回澄清问题"]
@@ -1685,7 +1682,7 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
     if user_id and conversation_id:
         save_conversation_turn(conversation_id, user_id, payload.message, message, {
             **state, "run_id": run_id, "products": [item["id"] for item in products],
-            "retrieval_source": retrieval_source, "guide_budget": budget,
+            "retrieval_source": retrieval_source, "guide_budget": str(budget) if budget is not None else None,
         })
     return {"data":{"message":message,"intent":{"type":"shopping","query":q,"region":region,"language":lang},"retrieval_source":retrieval_source,"strategy":strategy,"products":products,"trace":trace,"run_id":run_id,"confidence":confidence,"conversation_id":conversation_id,"channel":channel,"memory":{"history_turns":len(history)//2,"recalled_turns":len(recalled)}}}
 

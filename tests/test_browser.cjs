@@ -17,8 +17,8 @@ import backend.app as api
 from backend import integrations
 def offline_text(messages):
  question = messages[-1]['content'].splitlines()[0]
- assert question not in {'用户：预算300美元可以买什么？', '用户：What can I buy for $300?'}
- limits = {'用户：我的预算就三百块可以买什么': 30000, '用户：我就三百块钱，能买什么？': 30000,
+ assert question not in {'用户：预算300美元可以买什么？', '用户：What can I buy for $300?', '用户：这款多少钱？'}
+ limits = {'用户：我的预算就三百块可以买什么': 30000, '用户：我只有三百块钱，能买啥？': 30000,
            '用户：预算256.03元可以买什么': 25603}
  if question in limits:
   limit = limits[question]
@@ -329,9 +329,17 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await login('demo@example.com','demo1234');
     await page.setViewportSize({width:1280,height:960});
     assert.ok((await chat('我想看看耐热玻璃杯')).some(text=>text.includes('耐热玻璃杯')));
-    await checkOpenBudget('glass-history','我就三百块钱，能买什么？',1,budgetOptions);
+    await checkOpenBudget('glass-history','不要玻璃杯了，我的预算就三百块可以买什么',1,budgetOptions);
+    await checkOpenBudget('wording','我只有三百块钱，能买啥？',2,budgetOptions);
     await page.setViewportSize({width:1280,height:720});
-    await checkOpenBudget('exact-cents','预算256.03元可以买什么',2,[[50,'CNY',25603],[49,'CNY',25602]]);
+    await checkOpenBudget('exact-cents','预算256.03元可以买什么',3,[[50,'CNY',25603],[49,'CNY',25602]]);
+    const followupPrice=await guideTurn('这款多少钱？');
+    assert.equal(followupPrice.data.strategy,'direct');
+    assert.equal(followupPrice.data.retrieval_source,'conversation_context');
+    assert.equal(followupPrice.data.products[0].price,25603);
+    assert.equal(await followupPrice.reply.locator('[data-chat-product="50"]').getAttribute('href'),'/#product/50');
+    await drawerSettled();await screenshot('guide-open-budget-exact-followup');
+    await page.click('#close-guide');
     for(const [prompt,label] of [['预算300美元可以买什么？','currency-zh'],['What can I buy for $300?','currency-en']]){
       const {data,reply}=await guideTurn(prompt);
       assert.equal(data.strategy,'direct');assert.equal(data.retrieval_source,'clarification');

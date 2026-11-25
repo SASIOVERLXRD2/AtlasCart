@@ -723,7 +723,9 @@ class CommerceApiTest(unittest.TestCase):
             })}}],
         }
         prompts = ('我的预算就三百块可以买什么', '我就三百块钱，能买什么？', '我有三百块钱，能买什么？',
-                   '预算三百块，有什么可以买的？', '三百块预算能买什么？', '预算300块，能推荐点什么？')
+                   '预算三百块，有什么可以买的？', '三百块预算能买什么？', '预算300块，能推荐点什么？',
+                   '我只有三百块钱，能买啥？', '我只有三百块钱，还有什么商品可以买？',
+                   '预算：300元，可以买什么？', '不要玻璃杯了，我的预算就三百块可以买什么')
         for prompt, with_history in ((text, history) for text in prompts for history in (False, True)):
             prior = self.bundle_chat('耐热玻璃杯，预算 200 元') if with_history else None
             if prior:
@@ -737,7 +739,8 @@ class CommerceApiTest(unittest.TestCase):
                 request = json.loads(provider.call_args.args[0].data)
                 self.assertEqual([m['role'] for m in request['messages']], ['system', 'user'])
                 self.assertIn('30000 CNY', request['messages'][0]['content'])
-                self.assertIn(prompt, request['messages'][-1]['content'])
+                current_query = prompt.removeprefix('不要玻璃杯了，')
+                self.assertEqual(request['messages'][-1]['content'].splitlines()[0], f'用户：{current_query}')
                 candidates = json.loads(request['messages'][-1]['content'].splitlines()[-1].split('：', 1)[1])
                 self.assertTrue(all(p['currency'] == 'CNY' and p['price'] <= 30000 for p in candidates))
                 self.assertIn(3, {p['id'] for p in candidates})
@@ -777,6 +780,54 @@ class CommerceApiTest(unittest.TestCase):
                 if region == 'CN':
                     self.assertEqual({p['price'] for p in candidates if p['id'] in {1, 3, 4}}, {25602, 25603})
                     self.assertEqual([p['price'] for p in result['products'][:2]], [25603, 25602])
+
+    def test_guide_open_budget_exact_price_followup_reads_new_and_legacy_history(self):
+        with app_module.db() as conn:
+            conn.executemany('UPDATE products SET price_cny=? WHERE id=?', [(25603, 3), (25604, 1)])
+        conn.close()
+        reply = {'choices': [{'message': {'content': '{"product_ids":[1,3]}'}}]}
+        with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), \
+             patch.object(integrations, 'urlopen', side_effect=lambda *args, **kwargs: io.BytesIO(json.dumps(reply).encode())) as provider, \
+             patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    first = self.bundle_chat('预算256.03元可以买什么？')
+                    cid = first['conversation_id']
+                    self.assertEqual([(p['id'], p['price']) for p in first['products']], [(3, 25603)])
+                    saved = self.client.get(f'/api/v1/store/agent/conversations/{cid}').json()['data']['messages'][-1]
+                    self.assertEqual(saved['metadata']['guide_budget'], '256.03')
+                    if legacy:
+                        with app_module.db() as conn:
+                            conn.execute("""UPDATE conversation_messages
+                                            SET metadata=json_set(metadata, '$.guide_budget', 256.03)
+                                            WHERE conversation_id=? AND role='assistant'""", (cid,))
+                        conn.close()
+                    before = provider.call_count
+                    followup = self.bundle_chat('这款多少钱？', conversation_id=cid)
+                    self.assertEqual(provider.call_count, before)
+                    self.assertEqual((followup['strategy'], followup['retrieval_source']), ('direct', 'conversation_context'))
+                    self.assertEqual(followup['products'], first['products'])
+                    self.assertEqual(followup['products'][0]['url'], '/#product/3')
+                    self.assertIn('256.03', followup['message'])
+
+    def test_guide_fuzzy_model_cannot_exceed_explicit_budget(self):
+        with app_module.db() as conn:
+            conn.execute('UPDATE products SET price_cny=30001 WHERE id=1')
+        conn.close()
+        for content, expected in (('{"product_ids":[1,3]}', [3]), ('折叠速干旅行毛巾，预算 1 元', [4])):
+            reply = {'choices': [{'message': {'content': content}}]}
+            with self.subTest(content=content), \
+                 patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), \
+                 patch.object(integrations, 'urlopen', return_value=io.BytesIO(json.dumps(reply).encode())) as provider, \
+                 patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
+                result = self.bundle_chat('预算：300元，想找份礼物')
+                provider.assert_called_once()
+                messages = json.loads(provider.call_args.args[0].data)['messages']
+                candidates = json.loads(messages[-1]['content'].splitlines()[-1].split('：', 1)[1])
+                self.assertTrue(candidates)
+                self.assertTrue(all(p['currency'] == 'CNY' and p['price'] <= 30000 for p in candidates))
+                self.assertEqual(result['strategy'], 'qwen')
+                self.assertEqual([p['id'] for p in result['products']], expected)
 
     def test_guide_open_budget_clarifies_explicit_currency_mismatch_offline(self):
         prior = self.bundle_chat('旅行便携咖啡滤杯')

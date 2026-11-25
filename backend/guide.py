@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
-from backend.checkout import CURRENCY_TOKEN
+from backend.checkout import CURRENCY_MINOR_UNITS, CURRENCY_TOKEN
 
 
 # These describe many departments; alone they are not a product subject.
@@ -16,14 +16,17 @@ PRODUCT_CHARS = set("包鞋衣裤箱壶杯灯帽伞锅桌椅床书笔鼠键线�
 FOLLOW_UP = re.compile(r"预算|便宜|贵|价格|多少钱|[这那]款|[这那][个些]|它|上[面次]|刚才|继续|续航|防水|轻一点|更轻|推荐|budget|cheaper|price|these|those|\bit\b", re.I)
 REJECTED_TOPIC = re.compile(r"(?:不要|不想买|不考虑)[^，,。；;]*(?:[，,。；;]|$)")
 BUDGET_PREFIX = r"(?:预算|予算)\s*(?:就(?:是)?|只有|是|为|在|不超过)?|不超过|最多|budget\s*(?:of|is|under)?|under"
+AFTER_BUDGET_PREFIX = r"\s*:?\s*"
 AMOUNT = r"\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千]+"
 MONEY_UNIT = r"块钱?|人民币|美元|日元|元|円|CNY|USD|JPY"
 OPEN_QUESTION = re.compile(
-    r"(?:还)?(?:可以|能够?|够)?(?:买(?:到|点|些)?|推荐(?:点|些)?)什么(?:东西|商品)?|有什么(?:可以买|能买|推荐)的?|"
+    r"还?(?:可以|能够?|够)?(?:买(?:到|点|些)?|推荐(?:点|些)?)(?:什么|啥)(?:东西|商品)?|"
+    r"还?有什么(?:东西|商品)?(?:可以买|能买|推荐)的?|"
     r"\bwhat (?:can|could) i buy\b|何[がを]買えますか", re.I,
 )
 OPEN_LIMIT = re.compile(
-    rf"(?:我(?:的)?\s*)?(?:{BUDGET_PREFIX}|只有|就有?|有)?\s*(?P<prefix>{CURRENCY_TOKEN})?\s*(?P<amount>{AMOUNT})"
+    rf"(?:我(?:的)?\s*)?(?:(?:{BUDGET_PREFIX}|只有|就有?|有){AFTER_BUDGET_PREFIX})?"
+    rf"(?P<prefix>{CURRENCY_TOKEN})?\s*(?P<amount>{AMOUNT})"
     rf"\s*(?P<suffix>{CURRENCY_TOKEN}|块钱?)?\s*(?:的?预算)?\s*(?:以内|以下|で|なら)?", re.I,
 )
 
@@ -60,7 +63,7 @@ def positive_query(text: str) -> str:
     return REJECTED_TOPIC.sub("", text)
 
 
-def retrieve(text: str, catalog: list[dict], history: list[dict]) -> tuple[list[dict], str, str, float | None]:
+def retrieve(text: str, catalog: list[dict], history: list[dict], *, read_budget: bool = True) -> tuple[list[dict], str, str, Decimal | None]:
     """Prefer this turn; resolve a follow-up only against this conversation."""
     def ranked(query):
         matches = [(match_score(query, p), p) for p in catalog]
@@ -68,7 +71,7 @@ def retrieve(text: str, catalog: list[dict], history: list[dict]) -> tuple[list[
 
     # Ignore a rejected topic when the user explicitly switches products.
     query = positive_query(text)
-    budget = price_limit(query)
+    budget = price_limit(query) if read_budget else None
     matches = ranked(query)
     source = "current_message"
     if not matches and query == text and FOLLOW_UP.search(text):
@@ -84,7 +87,11 @@ def retrieve(text: str, catalog: list[dict], history: list[dict]) -> tuple[list[
                 selected = [by_id[pid] for pid in metadata.get("products", []) if pid in by_id]
                 matches = ranked(prior_query) if not selected else []
                 if budget is None and (selected or matches or metadata.get("retrieval_source") == "conversation_context"):
-                    budget = metadata["guide_budget"] if "guide_budget" in metadata else price_limit(prior_query)
+                    if "guide_budget" in metadata:
+                        stored = metadata["guide_budget"]
+                        budget = Decimal(str(stored)) if stored is not None else None
+                    else:
+                        budget = price_limit(prior_query)
                 if selected:
                     products = [p for p in selected if p["stock"] > 0]
                     return apply_constraints(text, products, budget), selected[0]["title_zh"], "conversation_context", budget
@@ -102,11 +109,11 @@ def retrieve(text: str, catalog: list[dict], history: list[dict]) -> tuple[list[
     return apply_constraints(text, products, budget), subject, source, budget
 
 
-def price_limit(text: str) -> float | None:
+def price_limit(text: str) -> Decimal | None:
     budget = re.search(
-        rf"(?:{BUDGET_PREFIX})\s*[¥￥$]?\s*({AMOUNT})|({AMOUNT})\s*(?:{MONEY_UNIT})?\s*(?:以内|以下)", text, re.I,
+        rf"(?:{BUDGET_PREFIX}){AFTER_BUDGET_PREFIX}[¥￥$]?\s*({AMOUNT})|({AMOUNT})\s*(?:{MONEY_UNIT})?\s*(?:以内|以下)", text, re.I,
     )
-    return float(budget_amount(budget[1] or budget[2])) if budget else None
+    return budget_amount(budget[1] or budget[2]) if budget else None
 
 
 def open_budget_terms(text: str) -> tuple[Decimal, tuple[str | None, str | None]] | None:
@@ -135,9 +142,11 @@ def budget_amount(amount: str) -> Decimal:
     return Decimal(total + (digit or 0))
 
 
-def apply_constraints(text: str, products: list[dict], budget: float | None) -> list[dict]:
+def apply_constraints(text: str, products: list[dict], budget: Decimal | None) -> list[dict]:
     if budget is not None:
-        products = [p for p in products if p["price"] <= budget * (1 if p["currency"] == "JPY" else 100)]
+        numerator, denominator = budget.as_integer_ratio()
+        limits = {currency: numerator * unit // denominator for currency, unit in CURRENCY_MINOR_UNITS.items()}
+        products = [p for p in products if p["price"] <= limits[p["currency"]]]
     if re.search(r"便宜|低价|cheaper|cheapest", text, re.I):
         products = sorted(products, key=lambda p: p["price"])
     return products

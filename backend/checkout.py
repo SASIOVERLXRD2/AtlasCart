@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, Field, StrictInt
 
+CURRENCY_MINOR_UNITS = {"CNY": 100, "USD": 100, "JPY": 1}
 CURRENCY_TOKEN = r"US\$|USD|美元|美金|CNY|RMB|人民币|JPY|日元|円|元|\$|¥"
 CURRENCY_ALIASES = {"$": "USD", "us$": "USD", "usd": "USD", "美元": "USD", "美金": "USD",
                     "cny": "CNY", "rmb": "CNY", "人民币": "CNY", "元": "CNY",
