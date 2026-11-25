@@ -706,6 +706,79 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(switched['retrieval_source'], 'current_message')
         self.assertEqual([item['url'] for item in switched['products']], ['/#product/1'])
 
+    def test_guide_open_budget_calls_qwen_with_and_without_glass_history(self):
+        with app_module.db() as conn:
+            conn.execute("UPDATE products SET title='耐热玻璃杯' WHERE id=6")
+            conn.execute("UPDATE products SET price_cny=30000 WHERE id=3")
+            conn.execute("UPDATE products SET price_cny=30001 WHERE id=1")
+            conn.execute("UPDATE products SET stock=0 WHERE id=2")
+            conn.execute("UPDATE products SET status='DRAFT' WHERE id=4")
+        conn.close()
+        prior = self.bundle_chat('耐热玻璃杯，预算 200 元')
+        self.assertEqual([p['id'] for p in prior['products']], [6])
+        prompt = '我的预算就三百块可以买什么'
+        reply = {
+            'model': 'qwen-test',
+            'usage': {'prompt_tokens': 123, 'completion_tokens': 45, 'total_tokens': 168},
+            'choices': [{'message': {'content': json.dumps({
+                'product_ids': [1, 2, 4, 999999, True, '3', 3, 3, 54],
+                'message': '这些商品一起买不超过预算', 'url': 'https://unverified.example/product',
+            })}}],
+        }
+        for cid in (None, prior['conversation_id']):
+            with self.subTest(glass_history=bool(cid)), \
+                 patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), \
+                 patch.object(integrations, 'urlopen', return_value=io.BytesIO(json.dumps(reply).encode())) as provider, \
+                 patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
+                result = self.bundle_chat(prompt, conversation_id=cid)
+                provider.assert_called_once()
+                request = json.loads(provider.call_args.args[0].data)
+                self.assertEqual([m['role'] for m in request['messages']], ['system', 'user'])
+                self.assertIn('300.0 CNY', request['messages'][0]['content'])
+                self.assertIn(prompt, request['messages'][-1]['content'])
+                candidates = json.loads(request['messages'][-1]['content'].splitlines()[-1].split('：', 1)[1])
+                self.assertTrue(all(p['currency'] == 'CNY' and p['price'] <= 30000 for p in candidates))
+                self.assertIn(3, {p['id'] for p in candidates})
+                self.assertEqual((result['strategy'], result['retrieval_source']), ('qwen', 'model_catalog'))
+                self.assertEqual([p['id'] for p in result['products']], [3, 54])
+                self.assertEqual([p['url'] for p in result['products']], ['/#product/3', '/#product/54'])
+                for p in result['products']:
+                    self.assertEqual(self.client.get(f"/api/v1/store/products/{p['id']}").json()['data'], p)
+                self.assertIn('备选', result['message'])
+                self.assertNotIn('一起买不超过预算', result['message'])
+                self.assertNotIn('bundle_quote', result)
+                run = self.client.get(f"/api/v1/merchant/agent-runs/{result['run_id']}", headers=self.merchant_headers).json()['data']
+                self.assertEqual(run['usage'], {**reply['usage'], 'model': 'qwen-test', 'source': 'provider'})
+
+    def test_guide_open_budget_keeps_specific_product_reference_and_bundle_routes(self):
+        with patch.object(app_module, 'qwen_chat', side_effect=AssertionError('Unexpected guide model call')):
+            single = self.bundle_chat('旅行便携咖啡滤杯多少钱？')
+            self.assertEqual((single['strategy'], single['retrieval_source']), ('direct', 'current_message'))
+            followup = self.bundle_chat('这款三百块能买到吗？', conversation_id=single['conversation_id'])
+            self.assertEqual((followup['strategy'], followup['retrieval_source']), ('direct', 'conversation_context'))
+            self.assertEqual([p['id'] for p in followup['products']], [6])
+            bundle_turn = self.bundle_chat('两件背包，一件耳机，500 元')
+            self.assertEqual((bundle_turn['retrieval_source'], bundle_turn['bundle_issue']), ('bundle', 'no_key'))
+            revision = self.bundle_chat('预算调整到 300 元', conversation_id=bundle_turn['conversation_id'])
+            self.assertEqual((revision['retrieval_source'], revision['bundle_issue']), ('bundle', 'requirements'))
+            landed = self.bundle_chat('我的预算就三百块可以买什么，含运税')
+            self.assertEqual((landed['retrieval_source'], landed['products']), ('bundle', []))
+
+    def test_guide_open_budget_degrades_without_reusing_history(self):
+        prior = self.bundle_chat('旅行便携咖啡滤杯')
+        for configured, source in (('', 'local_fallback'), ('synthetic-test-key', 'unavailable')):
+            with self.subTest(source=source), \
+                 patch.object(app_module, 'qwen_chat', integrations.qwen_chat), \
+                 patch.object(integrations, 'QWEN_API_KEY', configured), \
+                 patch.object(integrations, 'urlopen', side_effect=OSError('offline')) as provider:
+                result = self.bundle_chat('我的预算就三百块可以买什么', conversation_id=prior['conversation_id'])
+                self.assertEqual(provider.call_count, int(bool(configured)))
+                self.assertEqual((result['strategy'], result['retrieval_source']), ('local_fallback', 'clarification'))
+                self.assertEqual(result['products'], [])
+                self.assertIn('暂时', result['message'])
+                run = self.client.get(f"/api/v1/merchant/agent-runs/{result['run_id']}", headers=self.merchant_headers).json()['data']
+                self.assertEqual(run['usage']['source'], source)
+
     def test_bundle_english_shipping_destination_and_quote(self):
         for text in ('What is the shipping cost to Japan?', 'How much is shipping to Japan?',
                      'What is the delivery fee to Japan?'):

@@ -18,6 +18,11 @@ from backend import integrations
 def offline_model(messages, **kwargs):
  if kwargs.get('usage') is not None:
   kwargs['usage'].update(model='browser-test-model',source='provider',prompt_tokens=300,completion_tokens=132,total_tokens=432)
+ if messages[-1]['content'].splitlines()[0] == '用户：我的预算就三百块可以买什么':
+  assert len(messages) == 2 and '300.0 CNY' in messages[0]['content']
+  candidates = json.loads(messages[-1]['content'].splitlines()[-1].split('：', 1)[1])
+  assert candidates and all(p['currency'] == 'CNY' and p['price'] <= 30000 for p in candidates)
+  return '{"product_ids":[54,1,5,999999]}'
  if '商品资料草稿' in messages[0]['content']:
   return json.dumps({'description':'用于浏览器验证的跨境商品，具体使用条件请向商家确认。',
    'en':'Browser test item','ja':'ブラウザテスト商品','tags':['测试'],
@@ -57,6 +62,7 @@ with tempfile.TemporaryDirectory() as directory:
   return 'data:image/png;base64,'+base64.b64encode(raw).decode()
  conn=api.db()
  conn.execute('UPDATE products SET images=? WHERE id=1',(json.dumps([png(c) for c in ((36,112,112),(225,156,102),(169,185,202))]),))
+ conn.execute("UPDATE products SET title='耐热玻璃杯（旅行便携咖啡滤杯）' WHERE id=6")
  # Synthetic Taobao snapshots exist only in the disposable test database.
  for i in range(2):
   offer=api.TaobaoOffer(title=f'淘宝背包测试样品{i+1}',shop_name='浏览器测试店铺',
@@ -280,7 +286,33 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
       const cards=await page.locator(`[data-chat-messages="${channel}"] .assistant`).last().locator('.mini-product').allTextContents();
       await page.click('#close-guide');return cards;
     }
+    const drawerSettled=()=>page.waitForFunction(()=>Math.abs(document.querySelector('#guide-drawer').getBoundingClientRect().right-innerWidth)<1);
+    async function checkOpenBudget(scenario,historyTurns){
+      await page.click('#open-guide');
+      await page.fill('#chat-input','我的预算就三百块可以买什么');
+      const sent=page.waitForResponse(response=>response.url().endsWith('/store/agent/chat')&&response.request().method()==='POST');
+      await page.click('#chat-form button');
+      const data=(await (await sent).json()).data;
+      assert.equal(data.memory.history_turns,historyTurns);
+      assert.equal(data.strategy,'qwen');
+      assert.deepEqual(data.products.map(item=>[item.id,item.currency,item.price]),[[54,'CNY',4900],[1,'CNY',26900]]);
+      const reply=page.locator('#chat-messages .assistant').last();
+      await reply.locator('.agent-trace').filter({hasText:'千问模型'}).waitFor();
+      assert.match(await reply.innerText(),/单独备选/);
+      assert.equal(await reply.locator('.chat-quote').count(),0);
+      await drawerSettled();await screenshot('guide-open-budget-'+scenario);
+      const option=reply.locator('[data-chat-product="54"]');
+      assert.equal(await option.getAttribute('href'),'/#product/54');
+      await option.click();await page.waitForSelector('.product-detail-facts');
+      assert.equal(await page.locator('#modal-content h2').innerText(),'园艺浇水壶');
+      await page.click('#detail-close');
+    }
+    await checkOpenBudget('blank',0);
     await login('demo@example.com','demo1234');
+    await page.setViewportSize({width:1280,height:960});
+    assert.ok((await chat('我想看看耐热玻璃杯')).some(text=>text.includes('耐热玻璃杯')));
+    await checkOpenBudget('glass-history',1);
+    await page.setViewportSize({width:1280,height:720});
     for(let i=0;i<8;i++){
       await page.fill('#search-input',`账号A查询${i}`);await page.click('#search-btn');
       await page.waitForFunction(q=>state.searchHistory[0]?.query===q,`账号A查询${i}`);
@@ -297,7 +329,6 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await bundleMessage.locator('.chat-quote dd').last().innerText(),quotedTotal);
     assert.match(await bundleMessage.locator('.chat-quote-market').innerText(),/美国.*USD/);
     assert.equal(await page.evaluate(()=>state.cart.length),0);
-    const drawerSettled=()=>page.waitForFunction(()=>Math.abs(document.querySelector('#guide-drawer').getBoundingClientRect().right-innerWidth)<1);
     await drawerSettled();
     await screenshot('guide-bundle-desktop');
     await page.setViewportSize({width:390,height:844});
@@ -728,6 +759,6 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.doesNotMatch(await refundedOrder.locator('.return-progress').innerText(),/已拒绝/);
     await screenshot('consumer-refunded-mobile');
     assert.deepEqual(errors,[]);
-    console.log('Browser regression passed: linked guide recommendations outside search results, history links after reload, product deep links in a new tab and after refresh, unavailable product notice, standalone auth routes and refresh, CAPTCHA, 2-second autoplay and pointer-following drag without accidental clicks, isolated guide/support sessions and reload, exact owned tracking lookup, delivered map endpoint and Bezier controls, eight workbench routes, chart pixels, gallery, comparison, private search, roles, cart/order, favorites, review/reply, stale responses, cross-tab identity, revoked sessions and mobile layout.');
+    console.log('Browser regression passed: open-budget recommendations with and without glass history, linked guide recommendations outside search results, history links after reload, product deep links in a new tab and after refresh, unavailable product notice, standalone auth routes and refresh, CAPTCHA, 2-second autoplay and pointer-following drag without accidental clicks, isolated guide/support sessions and reload, exact owned tracking lookup, delivered map endpoint and Bezier controls, eight workbench routes, chart pixels, gallery, comparison, private search, roles, cart/order, favorites, review/reply, stale responses, cross-tab identity, revoked sessions and mobile layout.');
   }finally{if(browser)await browser.close();child.kill('SIGTERM')}
 })().catch(error=>{console.error(error);process.exitCode=1});
