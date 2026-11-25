@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 from backend import integrations, observability
 from backend.checkout import CartItemIn
 from backend.guide import match_score
-from backend.support import SHIPPING_PRICE
+from backend.support import DESTINATION, LANDED_COST, MARKETS, SHIPPING_PRICE, shipping_destinations
 
 MAX_ROUNDS = 6
 TOTAL_TIMEOUT = 18
@@ -26,19 +26,9 @@ BUNDLE = re.compile(
     r"組み合わせ|まとめ買い|総予算|必須|"
     r"\b(?:bundle|pair with|all[- ]in|overall budget|total (?:budget|price|cost)|must[- ]have|must include|required)\b", re.I,
 )
-MARKETS = {
-    "US": r"美国|米国|アメリカ|united states(?: of america)?|u\.?s\.?a?\.?",
-    "CN": r"中国大陆|中国|mainland china|china|cn",
-    "JP": r"日本|japan|jp",
-}
-DESTINATION = re.compile(
-    r"(?:寄(?:往|到)?|发(?:往|到)|送(?:往|到)|目的地(?:为|是)?\s*:?\s*|"
-    r"\b(?:ship(?:ping)?|deliver(?:y)?|send)\s+to\s+(?:the\s+)?)\s*("
-    + "|".join(MARKETS.values()) + r")(?![a-z])|(" + "|".join(MARKETS.values()) + r")\s*(?:へ(?:配送|発送)?|宛て)", re.I,
-)
 CURRENCY = r"US\$|USD|美元|美金|CNY|RMB|人民币|JPY|日元|円|元|\$|¥"
 MONEY = re.compile(
-    rf"(?:(?:总预算|预算总额|预算|总价|総予算|予算)\s*(?:是|为|不超过|上限)?\s*:?\s*|"
+    rf"(?:(?:总预算|预算总额|预算|总价|総予算|予算)\s*(?:是|为|不超过|上限|(?:降低|降|提高|调整|改)(?:到|至|为|成))?\s*:?\s*|"
     rf"\b(?:(?:overall|total)\s+budget|budget|no more than|at most|up to|under|max(?:imum)?)\s*(?:of |is |under )?:?\s*)?"
     rf"(?P<prefix>{CURRENCY})?\s*(?P<amount>\d+(?:\.\d+)?)\s*(?P<suffix>{CURRENCY})?"
     r"(?:\s*(?:以内|以下|まで|max\b))?", re.I,
@@ -50,7 +40,7 @@ CURRENCIES = {"$": "USD", "us$": "USD", "usd": "USD", "美元": "USD", "美金":
 PREFERENCE = re.compile(r"^(?:优先|最好(?:是|有)?|prefer(?:ably)?\s+|optional\s+)|(?:优先|可选|(?:\s+if possible|\s+preferred|\s+optional))$", re.I)
 REQUIRED = re.compile(r"^(?:必选|必须(?:要|有|包含)?|必买|必須|must (?:have|include) |required )\s*|(?:必选|必买|必須|必须要有|\s+required|\s+is a must)$", re.I)
 REQUEST = re.compile(
-    r"^(?:请(?:帮我)?|帮我|我(?:想要|想|需要|要)|给我|需要|想买|想要|选购|挑选|推荐|买|配上|配(?!件)|搭配|组单|"
+    r"^(?:请(?:帮我)?|帮我|我(?:想要|想|需要|要)|给我|需要|想买|想要|选购|挑选|推荐|改买|买|配上|配(?!件)|搭配|组单|"
     r"まとめ買い|おすすめ|"
     r"please\s+|(?:i need|i want|i'd like|recommend|build|choose|find|include|buy)\s+|"
     r"(?:a |the )?bundle (?:with|of|for)\s+|(?:what is the|show me the)\s+|(?:of|for|with)\s+)", re.I,
@@ -89,11 +79,36 @@ def strip_request(text):
     return text
 
 
+def item_requirement(clause):
+    clause = strip_request(clause)
+    if not clause:
+        return None
+    preferred = bool(PREFERENCE.search(clause))
+    required = bool(REQUIRED.search(clause))
+    subject = strip_request(REQUIRED.sub("", PREFERENCE.sub("", clause)).strip())
+    quantity = QUANTITY.match(subject)
+    if not quantity:
+        return subject, 1, preferred, required
+    value = quantity[1] or quantity[2]
+    units = int(value) if value.isdecimal() else COUNTS[value]
+    return subject[quantity.end():].strip(), units, preferred, required
+
+
 def listed_subjects(text, catalog):
-    if re.search(r"不要|不想买|不考虑", text):
-        return []
-    subjects = dict.fromkeys(strip_request(piece.strip(" :。.")) for piece in SPLIT.split(text))
-    return [subject for subject in subjects if subject and any(subject_matches(subject, product) for product in catalog)]
+    subjects = {}
+    for clause in SPLIT.split(text.casefold()):
+        item = item_requirement(clause.strip(" :。."))
+        if item is None:
+            continue
+        subject, units, _, _ = item
+        if subject and any(subject_matches(subject, product) for product in catalog):
+            subjects[subject] = subjects.get(subject, 0) + units
+    return subjects
+
+
+def is_request(text, subjects):
+    return bool(BUNDLE.search(text) or LANDED_COST.search(text) or
+                ((len(subjects) > 1 or any(units != 1 for units in subjects.values())) and has_budget(text)))
 
 
 def has_budget(text):
@@ -101,11 +116,6 @@ def has_budget(text):
         (amount := MONEY.fullmatch(clause.strip())) and (amount["prefix"] or amount["suffix"])
         for clause in SPLIT.split(text)
     ))
-
-
-def shipping_destinations(text):
-    return {code for match in DESTINATION.finditer(text) for code, names in MARKETS.items()
-            if re.fullmatch(names, match[1] or match[2], re.I)}
 
 
 def parse_policy(text, region, currencies, minor_units, catalog):
@@ -136,18 +146,10 @@ def parse_policy(text, region, currencies, minor_units, catalog):
             continue
         if MONEY_CLAUSE.search(clause):
             return None, "budget"
-        clause = strip_request(re.sub(r"^(?:组合|套装|セット|bundle)\s*:?$", "", clause))
-        if not clause:
+        item = item_requirement(re.sub(r"^(?:组合|套装|セット|bundle)\s*:?$", "", clause))
+        if item is None:
             continue
-        preferred = bool(PREFERENCE.search(clause))
-        required = bool(REQUIRED.search(clause))
-        subject = strip_request(REQUIRED.sub("", PREFERENCE.sub("", clause)).strip())
-        quantity = QUANTITY.match(subject)
-        units = 1
-        if quantity:
-            value = quantity[1] or quantity[2]
-            units = int(value) if value.isdecimal() else COUNTS[value]
-            subject = subject[quantity.end():].strip()
+        subject, units, preferred, required = item
         if not subject or not any(subject_matches(subject, product) for product in catalog):
             return None, "requirements"
         if not 1 <= units <= MAX_UNITS or (preferred and (required or units != 1)):

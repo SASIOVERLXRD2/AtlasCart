@@ -12,6 +12,16 @@ SUPPORT_INTENTS = (
 )
 SHOPPING = re.compile(r"(?<!不)(?:想|要|改|准备|打算|重新|再)买|选购|挑选|推荐|想找|^\s*买(?!了)|買いたい|おすすめ|探して|\b(?:buy|shop|recommend)\b", re.I)
 ORDER_ID = re.compile(r"(?<![a-z0-9])(?:CB-\d{4}-[a-z0-9]+|[a-z]{0,8}-?\d{6,}[a-z]{0,4})(?![a-z0-9])", re.I)
+MARKETS = {
+    "US": r"美国|米国|アメリカ|united states(?: of america)?|u\.?s\.?a?\.?",
+    "CN": r"中国大陆|中国|mainland china|china|cn",
+    "JP": r"日本|japan|jp",
+}
+DESTINATION = re.compile(
+    r"(?:寄(?:往|到)?|发(?:往|到)|送(?:往|到)|目的地(?:为|是)?\s*:?\s*|"
+    r"\b(?:ship(?:ping)?|deliver(?:y)?|send)(?:\s+(?:costs?|fees?))?\s+to\s+(?:the\s+)?)\s*("
+    + "|".join(MARKETS.values()) + r")(?![a-z])|(" + "|".join(MARKETS.values()) + r")\s*(?:へ(?:配送|発送)?|宛て)", re.I,
+)
 SHIPPING_FEE = re.compile(r"免运费|运费|包邮|配送费|送料|送料無料|\b(?:free shipping|(?:shipping|delivery) (?:costs?|fees?)|how much is shipping)\b", re.I)
 LANDED_COST = re.compile(
     r"(?:包含|含)?\s*(?:运费|税费?)\s*(?:和|及|与|\+|、)\s*(?:运费|税费?)|"
@@ -23,8 +33,15 @@ LANDED_COST = re.compile(
 SHIPPING_PRICE = re.compile(rf"{LANDED_COST.pattern}|{SHIPPING_FEE.pattern}|税费|\btax(?:es)? (?:costs?|fees?)\b", re.I)
 
 
+def shipping_destinations(text):
+    return {code for match in DESTINATION.finditer(text) for code, names in MARKETS.items()
+            if re.fullmatch(names, match[1] or match[2], re.I)}
+
+
 def explicit_intent(text):
     text = re.sub(r"(?:不(?:想|要|用)?|取消)(?:退货|退款|退钱)了?", "", text)
+    if SHIPPING_PRICE.search(text):
+        text = DESTINATION.sub(" ", text)
     text = SHIPPING_PRICE.sub(" ", text)
     return next((intent for intent, pattern in SUPPORT_INTENTS if re.search(pattern, text, re.I)), None)
 

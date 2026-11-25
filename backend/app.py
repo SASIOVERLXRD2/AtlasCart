@@ -30,7 +30,7 @@ from backend import observability
 from backend.checkout import CartItemIn
 from backend.seed import seed_products, translate_demo_descriptions
 from backend.market import TaobaoOffer, TaobaoOffersIn, sales_value
-from backend.guide import retrieve as retrieve_guide_products, apply_constraints as guide_constraints
+from backend.guide import retrieve as retrieve_guide_products, apply_constraints as guide_constraints, positive_query
 from backend.returns import ReviewIn, RefundIn
 from backend.integrations import AMAP_JS_KEY, AMAP_WEB_KEY, QWEN_API_KEY, SHIP_FROM_ADDRESS, amap_config, amap_geocode, qwen_chat, runtime_revision
 
@@ -793,7 +793,7 @@ def save_conversation_turn(conversation_id: str, user_id: str, user_text: str, a
     try:
         if not conn.execute("SELECT 1 FROM conversations WHERE id=? AND user_id=?", (conversation_id, user_id)).fetchone():
             raise HTTPException(404, "导购会话不存在或不属于当前用户")
-        user_metadata = {key: metadata[key] for key in ("business_intent", "order_id", "scope_boundary") if key in metadata}
+        user_metadata = {key: metadata[key] for key in ("business_intent", "order_id", "scope_boundary", "retrieval_source") if key in metadata}
         conn.execute("INSERT INTO conversation_messages(conversation_id,user_id,role,content,metadata,created_at) VALUES(?,?,?,?,?,?)", (conversation_id, user_id, "user", user_text, json.dumps(user_metadata, ensure_ascii=False), timestamp))
         conn.execute("INSERT INTO conversation_messages(conversation_id,user_id,role,content,metadata,created_at) VALUES(?,?,?,?,?,?)", (conversation_id, user_id, "assistant", assistant_text, json.dumps(metadata, ensure_ascii=False), timestamp))
         conn.execute("UPDATE conversations SET updated_at=? WHERE id=? AND user_id=?", (timestamp, conversation_id, user_id))
@@ -1505,6 +1505,30 @@ def run_agent_chat(request: Request, payload: AgentIn, *, channel="shopping"):
         return result
 
 
+def shopping_context(history):
+    ordinary = []
+    active_bundle = None
+    for turn in history:
+        metadata = turn["metadata"]
+        if metadata.get("scope_boundary"):
+            continue
+        if turn["role"] == "assistant":
+            if metadata.get("bundle_status"):
+                ordinary.clear()
+                active_bundle = metadata
+                continue
+            # Older shipping replies have no retrieval_source in their metadata.
+            question = ordinary[-1] if ordinary and ordinary[-1]["role"] == "user" else None
+            source = metadata.get("retrieval_source")
+            if source == "shipping_rules" or (not source and question and support_service.SHIPPING_FEE.search(question["content"])):
+                if question:
+                    ordinary.pop()
+                continue
+            active_bundle = None
+        ordinary.append(turn)
+    return ordinary, active_bundle
+
+
 def respond_agent_chat(payload, channel, user, conversation_id, history, recalled):
     region, lang = payload.region, payload.language
     user_id = user["id"] if user else None
@@ -1543,32 +1567,29 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
         return {"data": {**data, "intent": {"type": state["business_intent"], "order_id": state["order_id"], "query": payload.message, "region": region, "language": lang},
                          "run_id": run_id, "conversation_id": conversation_id, "channel": channel,
                          "memory": {"history_turns": len(history)//2, "recalled_turns": 0}}}
-    shopping_history = [turn for turn in history if not turn["metadata"].get("scope_boundary")]
-    recalled = [turn for turn in recalled if not turn["metadata"].get("scope_boundary") and not support_service.explicit_intent(turn["content"])]
+    shopping_history, active_bundle = shopping_context(history)
     catalog = list_products(region, lang)["data"]
     text = normalize("NFKC", payload.message).strip()
-    subjects = bundle.listed_subjects(text, catalog)
-    previous_bundle = shopping_history[-1]["metadata"].get("bundle_status") if shopping_history else None
-    bundle_request = (bundle.BUNDLE.search(text) or support_service.LANDED_COST.search(text)
-                      or (len(subjects) > 1 and bundle.has_budget(text)))
-    shipping_question = bool(support_service.SHIPPING_FEE.search(text))
-    bundle_followup = previous_bundle and not shipping_question and (
-        bundle.MONEY.fullmatch(text.rstrip(" .!?。！？")) or bundle.FOLLOW_UP.search(text))
-    if bundle_request or bundle_followup:
-        return respond_bundle(payload, user_id, conversation_id, shopping_history, catalog, previous_bundle)
+    query = positive_query(text)
+    subjects = bundle.listed_subjects(query, catalog)
+    shipping_question = bool(support_service.SHIPPING_FEE.search(query))
+    budget_revision = bool(active_bundle and bundle.MONEY.fullmatch(query.rstrip(" .!?。！？")))
+    bundle_followup = active_bundle and not shipping_question and (budget_revision or bundle.FOLLOW_UP.search(query))
+    if bundle.is_request(query, subjects) or bundle_followup:
+        return respond_bundle(payload, user_id, conversation_id, history, catalog, active_bundle, budget_revision)
     usage = None
     with observability.observation(name="catalog.retrieve", as_type="retriever") as retrieval:
-        products, q, retrieval_source = retrieve_guide_products(text, catalog, shopping_history)
+        products, q, retrieval_source, budget = retrieve_guide_products(text, catalog, shopping_history)
         if len(subjects) > 1:
             matches = [product for subject in subjects for product in retrieve_guide_products(subject, catalog, [])[0][:1]]
-            products = list({product["id"]: product for product in matches}.values())
+            products = guide_constraints(query, list({product["id"]: product for product in matches}.values()), budget)
             q, retrieval_source = " / ".join(subjects), "current_message"
         if retrieval is not None:
             retrieval.update(metadata={"catalog_size": len(catalog), "product_ids": [item["id"] for item in products], "source": retrieval_source})
     clear_intent = bool(q)
     trace=["按当前消息检索商品名称、类目与标签"]
     if shipping_question:
-        destinations = bundle.shipping_destinations(text)
+        destinations = support_service.shipping_destinations(query)
         if len(destinations) > 1:
             message = {"en": "Which market are you shipping to?", "ja": "配送先の国を一つ指定してください。"}.get(lang, "请确认一个收货目的地。")
         else:
@@ -1584,6 +1605,12 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
         trace += ["按相关程度匹配", "校验在售状态、库存和预算"]
         strategy = "direct"
     else:
+        recalled = [
+            turn for turn in recalled if not turn["metadata"].get("scope_boundary")
+            and turn["metadata"].get("retrieval_source") not in {"bundle", "shipping_rules"}
+            and not support_service.explicit_intent(turn["content"])
+            and not bundle.is_request(turn["content"], bundle.listed_subjects(turn["content"], catalog))
+        ]
         available = [item for item in catalog if item["stock"] > 0]
         catalog_text = json.dumps([{key: item[key] for key in ("id", "title", "title_zh", "category", "tags", "price", "currency")} for item in available], ensure_ascii=False)
         usage = {}
@@ -1603,8 +1630,8 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
         if not products and not generated:
             # A plain-text fallback is still resolved through the local catalog;
             # never display the model's sentence as if it were verified data.
-            products, q, _ = retrieve_guide_products(llm_message or payload.message, catalog, [])
-        products = guide_constraints(payload.message, products)
+            products, q, _, _ = retrieve_guide_products(llm_message or payload.message, catalog, [])
+        products = guide_constraints(text, products, budget)
         retrieval_source = "model_catalog" if products else "clarification"
         trace += ["语义匹配完整可售目录", "验证商品ID、库存和预算" if products else "需求未明确：返回澄清问题"]
         strategy = "qwen" if llm_message else "local_fallback"
@@ -1631,7 +1658,10 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
     confidence = 0.92 if clear_intent and products else 0.78 if strategy == "qwen" else 0.65
     run_id=log_agent_run("shopping_guide",payload.message,message,trace,confidence, user_id, conversation_id, usage=usage, strategy=strategy)
     if user_id and conversation_id:
-        save_conversation_turn(conversation_id, user_id, payload.message, message, {**state, "run_id": run_id, "products": [item["id"] for item in products]})
+        save_conversation_turn(conversation_id, user_id, payload.message, message, {
+            **state, "run_id": run_id, "products": [item["id"] for item in products],
+            "retrieval_source": retrieval_source, "guide_budget": budget,
+        })
     return {"data":{"message":message,"intent":{"type":"shopping","query":q,"region":region,"language":lang},"retrieval_source":retrieval_source,"strategy":strategy,"products":products,"trace":trace,"run_id":run_id,"confidence":confidence,"conversation_id":conversation_id,"channel":channel,"memory":{"history_turns":len(history)//2,"recalled_turns":len(recalled)}}}
 
 
@@ -1648,12 +1678,16 @@ def shipping_rule_message(region, lang):
     }.get(lang, f"标准运费为 {fee}，商品小计满 {minimum} 免运费。请按购物车商品小计确认是否免运费。")
 
 
-def respond_bundle(payload, user_id, conversation_id, history, catalog, previous_bundle):
+def respond_bundle(payload, user_id, conversation_id, history, catalog, active_bundle, budget_revision):
     lang, region = payload.language, payload.region
     currencies = {code: market["currency"] for code, market in REGIONS.items()}
-    policy, issue = bundle.parse_policy(payload.message, region, currencies, CURRENCY_MINOR_UNITS, catalog)
-    if previous_bundle and policy and policy.budget is None and len(policy.required) == 1:
-        issue = "requirements"
+    if budget_revision:
+        region = active_bundle.get("bundle_region") or (active_bundle.get("bundle_quote") or {}).get("region", region)
+        policy, issue = None, "requirements"
+    else:
+        policy, issue = bundle.parse_policy(payload.message, region, currencies, CURRENCY_MINOR_UNITS, catalog)
+        if active_bundle and policy and policy.budget is None and len(policy.required) == 1:
+            issue = "requirements"
     quote, products, usage = None, [], None
     if issue:
         status, strategy = "clarification", "direct"
@@ -1678,7 +1712,7 @@ def respond_bundle(payload, user_id, conversation_id, history, catalog, previous
         "destination": ("请确认一个收货目的地，并重述整组需求。", "Confirm one shipping destination and restate your full request.", "配送先を一つ指定して、ご希望の組み合わせをもう一度入力してください。"),
         "currency": ("预算币种与收货市场不一致。请按目的地币种重述整组预算和必选商品。", "Your budget currency differs from the shipping market. Restate your budget in the destination currency and list the required items.", "予算と配送先の通貨が異なります。配送先の通貨で予算と必須商品を指定してください。"),
         "budget": ("请重述整组需求，并给出一个明确的最高预算。", "Restate the full request with a single maximum budget.", "組み合わせの希望と予算の上限をもう一度指定してください。"),
-        "requirements": ("请重述整组需求，用逗号分开商品名称、数量和预算，并标明哪些必选、哪些只是优先。", "Restate the full request, separating item names, quantities and budget with commas. Mark required items and preferences.", "商品名、数量、予算を読点で区切り、必須商品と希望商品を指定してください。"),
+        "requirements": ("请重述整组需求，用逗号分开收货地、商品名称、数量和预算，并标明哪些必选、哪些只是优先。", "Restate the full request with the shipping destination, item names, quantities and budget. Mark required items and preferences.", "配送先、商品名、数量、予算を指定し、必須商品と希望商品を分けてください。"),
     }
     message = messages[issue if status == "clarification" else status][{"en": 1, "ja": 2}.get(lang, 0)]
     confidence = 0.92 if quote else 0.65
@@ -1688,6 +1722,7 @@ def respond_bundle(payload, user_id, conversation_id, history, catalog, previous
         save_conversation_turn(conversation_id, user_id, payload.message, message, {
             "business_intent": "shopping", "order_id": None, "run_id": run_id,
             "products": [product["id"] for product in products], "bundle_quote": quote, "bundle_status": status,
+            "retrieval_source": "bundle", "bundle_region": region,
         })
     return {"data": {"message": message, "intent": {"type": "shopping", "query": "", "region": region, "language": lang},
                      "retrieval_source": "bundle", "strategy": strategy, "bundle_status": status, "bundle_issue": issue,

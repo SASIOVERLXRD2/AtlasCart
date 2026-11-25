@@ -11,6 +11,7 @@ GENERIC_TERMS = {"日常", "便携", "轻量", "旅行", "户外", "通勤", "�
 # would turn filler words into recommendations.
 PRODUCT_CHARS = set("包鞋衣裤箱壶杯灯帽伞锅桌椅床书笔鼠键线壳裙")
 FOLLOW_UP = re.compile(r"预算|便宜|贵|价格|多少钱|[这那]款|[这那][个些]|它|上[面次]|刚才|继续|续航|防水|轻一点|更轻|推荐|budget|cheaper|price|these|those|\bit\b", re.I)
+REJECTED_TOPIC = re.compile(r"(?:不要|不想买|不考虑)[^，,。；;]*(?:[，,。；;]|$)")
 
 
 def match_score(text: str, product: dict) -> tuple[int, str]:
@@ -41,47 +42,60 @@ def match_score(text: str, product: dict) -> tuple[int, str]:
     return best
 
 
-def retrieve(text: str, catalog: list[dict], history: list[dict]) -> tuple[list[dict], str, str]:
+def positive_query(text: str) -> str:
+    return REJECTED_TOPIC.sub("", text)
+
+
+def retrieve(text: str, catalog: list[dict], history: list[dict]) -> tuple[list[dict], str, str, float | None]:
     """Prefer this turn; resolve a follow-up only against this conversation."""
     def ranked(query):
         matches = [(match_score(query, p), p) for p in catalog]
         return sorted((item for item in matches if item[0][0]), key=lambda item: (-item[0][0], -item[1]["rating"], item[1]["id"]))
 
     # Ignore a rejected topic when the user explicitly switches products.
-    query = re.sub(r"(?:不要|不想买|不考虑)[^，,。；;]*(?:[，,。；;]|$)", "", text)
+    query = positive_query(text)
+    budget = price_limit(query)
     matches = ranked(query)
     source = "current_message"
     if not matches and query == text and FOLLOW_UP.search(text):
         by_id = {p["id"]: p for p in catalog}
+        metadata = {}
         for turn in reversed(history):
             if turn["role"] == "assistant":
                 metadata = turn.get("metadata", {})
                 if metadata.get("business_intent", "shopping") != "shopping":
                     break
-                selected = [by_id[pid] for pid in metadata.get("products", []) if pid in by_id]
-                if selected:
-                    return apply_constraints(text, [p for p in selected if p["stock"] > 0]), selected[0]["title_zh"], "conversation_context"
             elif turn["role"] == "user":
-                matches = ranked(turn["content"])
+                prior_query = positive_query(turn["content"])
+                selected = [by_id[pid] for pid in metadata.get("products", []) if pid in by_id]
+                matches = ranked(prior_query) if not selected else []
+                if budget is None and (selected or matches or metadata.get("retrieval_source") == "conversation_context"):
+                    budget = metadata["guide_budget"] if "guide_budget" in metadata else price_limit(prior_query)
+                if selected:
+                    products = [p for p in selected if p["stock"] > 0]
+                    return apply_constraints(text, products, budget), selected[0]["title_zh"], "conversation_context", budget
                 if matches:
                     source = "conversation_context"
                     break
+                metadata = {}
     if not matches:
-        return [], "", "clarification"
+        return [], "", "clarification", budget
     subject = matches[0][0][1]
     # A long exact name must not bring along weak matches from another subject.
     threshold = matches[0][0][0]
     matches = [item for item in matches if item[0][0] >= threshold]
     products = [p for _, p in matches if p["stock"] > 0]
-    return apply_constraints(text, products), subject, source
+    return apply_constraints(text, products, budget), subject, source, budget
 
 
-def apply_constraints(text: str, products: list[dict]) -> list[dict]:
-    """Apply explicit maximum budget in the selected destination currency."""
+def price_limit(text: str) -> float | None:
     budget = re.search(r"(?:预算\s*(?:是|为|在|不超过)?|不超过|最多|budget\s*(?:of|is|under)?|under)\s*[¥￥$]?\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:元|美元|日元)?\s*(?:以内|以下)", text, re.I)
-    if budget:
-        amount = float(budget.group(1) or budget.group(2))
-        products = [p for p in products if p["price"] <= amount * (1 if p["currency"] == "JPY" else 100)]
+    return float(budget.group(1) or budget.group(2)) if budget else None
+
+
+def apply_constraints(text: str, products: list[dict], budget: float | None) -> list[dict]:
+    if budget is not None:
+        products = [p for p in products if p["price"] <= budget * (1 if p["currency"] == "JPY" else 100)]
     if re.search(r"便宜|低价|cheaper|cheapest", text, re.I):
         products = sorted(products, key=lambda p: p["price"])
     return products
