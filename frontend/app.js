@@ -253,20 +253,54 @@ function selectChatChannel(channel){
   $('#chat-title').textContent=channel==='shopping'?'Atlas 商品导购':'Atlas 售后客服';
   $('#chat-subtitle').textContent=channel==='shopping'?'商品选购与预算建议':'订单物流与退货退款';
   $('#chat-input').value='';$('#chat-input').placeholder=channel==='shopping'?'描述你的购物需求…':'输入平台订单号或运单号…';
-  $('#chat-suggestions').innerHTML=(channel==='shopping'?['日本短途旅行背包','适合通勤的降噪耳机']:['我要退货','查询退款进度']).map(text=>`<button>${text}</button>`).join('');
+  loadChatSuggestions();
+}
+async function loadChatSuggestions(){
+  const box=$('#chat-suggestions'),channel=state.chatChannel,region=state.region,lang=state.lang,version=state.identityVersion;
+  const request=state.chatSuggestionRequest=(state.chatSuggestionRequest||0)+1;
+  box.replaceChildren();
+  if(channel==='support'){
+    box.innerHTML='<button>我要退货</button><button>查询退款进度</button>';
+  }else if($('#guide-drawer').classList.contains('open')){
+    try{
+      const {data}=await api(`/store/products?region=${region}&lang=${lang}&sort=rating`);
+      if(request!==state.chatSuggestionRequest||version!==state.identityVersion||region!==state.region)return;
+      box.innerHTML=data.filter(p=>p.stock>0).slice(0,2).map(p=>`<button data-user-content>${escapeHtml(p.title)}</button>`).join('');
+    }catch{ /* Unavailable suggestions never block chat. */ }
+  }
 }
 function openGuide(channel='shopping'){
   if(channel==='support'&&state.user?.role!=='consumer'){if(!state.user)showAuth();toast('请登录消费者账号使用售后客服');return}
-  selectChatChannel(channel);$('#guide-drawer').classList.add('open');$('#chat-input').focus();
+  $('#guide-drawer').classList.add('open');selectChatChannel(channel);$('#chat-input').focus();
 }
 function chatMessages(channel=state.chatChannel){return $(`[data-chat-messages="${channel}"]`)}
-function addChat(text,who='user',channel=state.chatChannel){const m=chatMessages(channel);const d=document.createElement('div');d.className=`chat ${who}`;if(who==='user'||!localeText[text])d.setAttribute('data-user-content','');d.textContent=text;m.appendChild(d);m.scrollTop=m.scrollHeight;return d}
+function addChat(text,who='user',channel=state.chatChannel,createdAt){
+  const m=chatMessages(channel),d=document.createElement('div'),body=document.createElement('div');
+  d.className=`chat ${who}`;body.className='chat-text';
+  if(who==='user'||!localeText[text])body.setAttribute('data-user-content','');
+  body.textContent=text;d.appendChild(body);
+  if(createdAt)setChatTime(d,createdAt);
+  m.appendChild(d);m.scrollTop=m.scrollHeight;return d;
+}
+function setChatTime(bubble,value){
+  const date=new Date(value);
+  if(Number.isNaN(date.getTime()))return;
+  const time=bubble.querySelector('time')||document.createElement('time');
+  const locale={zh:'zh-CN',en:'en-US',ja:'ja-JP'}[state.lang];
+  const today=date.toDateString()===new Date().toDateString();
+  time.className='chat-time';time.dateTime=value;time.setAttribute('data-user-content','');
+  time.textContent=new Intl.DateTimeFormat(locale,{...(today?{}:{dateStyle:'short'}),timeStyle:'short'}).format(date);
+  time.title=new Intl.DateTimeFormat(locale,{dateStyle:'full',timeStyle:'long'}).format(date);
+  time.setAttribute('aria-label',time.title);
+  if(!time.parentNode)bubble.appendChild(time);
+}
 function appendChatProducts(container,products,quote){
   if(!products.length)return;
   const cards=document.createElement('div');cards.className='chat-products';
+  if(products.length>3&&!quote)cards.classList.add('chat-products-scroll');
   const quantities=new Map(quote?.items.map(item=>[item.product_id,item.quantity]));
   const addLabel=quote?'加入 1 件':'加入';
-  cards.innerHTML=products.map(p=>`<div class="mini-product"><div><a href="${escapeHtml(p.url)}" data-chat-product="${p.id}">${escapeHtml(p.title)}</a>${quantities.has(p.id)?` × ${quantities.get(p.id)}`:''}<br><small>${money(p.price,p.currency)}</small></div><button class="${state.user?.role==='merchant'?'hidden':''}" data-chat-add="${p.id}">${t(addLabel)}</button></div>`).join('');
+  cards.innerHTML=products.map(p=>`<div class="mini-product"><div><a href="${escapeHtml(p.url)}" data-chat-product="${p.id}" data-user-content>${escapeHtml(p.title)}</a>${quantities.has(p.id)?` × ${quantities.get(p.id)}`:''}<br><small>${money(p.price,p.currency)}</small></div><button class="${state.user?.role==='merchant'?'hidden':''}" data-chat-add="${p.id}">${addLabel}</button></div>`).join('');
   container.appendChild(cards);
   $$('[data-chat-product]',cards).forEach(link=>link.onclick=event=>{
     if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
@@ -300,10 +334,11 @@ async function restoreConversation(channel){
       if(result.data.channel!==channel)throw Object.assign(new Error('会话类型不匹配'),{status:404});
       chatMessages(channel).innerHTML='';
       result.data.messages.forEach(message=>{
-        const container=addChat(message.content,message.role==='user'?'user':'assistant',channel);
+        const container=addChat(message.content,message.role==='user'?'user':'assistant',channel,message.created_at);
         appendChatProducts(container,message.products,message.bundle_quote);
         appendBundleQuote(container,message.bundle_quote,true);
       });
+      scrollToChatReply(chatMessages(channel).lastElementChild,channel);
       localStorage.setItem(`atlas_conversation_${state.user.id}_${channel}`,state.conversations[channel]);
     }
   }catch(error){
@@ -311,6 +346,12 @@ async function restoreConversation(channel){
     if(error.status===404){state.conversations[channel]='';localStorage.removeItem(`atlas_conversation_${state.user.id}_${channel}`)}
     else toast(error.message);
   }
+}
+function scrollToChatReply(reply,channel){
+  if(!reply)return;
+  const box=chatMessages(channel);
+  if(reply.offsetHeight>box.clientHeight)box.scrollTop+=reply.getBoundingClientRect().top-box.getBoundingClientRect().top;
+  else box.scrollTop=box.scrollHeight;
 }
 function attachAgentFeedback(container,runId,ownerId){
   if(!ownerId)return;
@@ -328,21 +369,17 @@ function attachAgentFeedback(container,runId,ownerId){
 async function chat(text,orderId){
   if(state.chatBusy||!state.memoryReady)return;
   const version=state.identityVersion,channel=state.chatChannel;state.chatBusy=true;$('#chat-form button').disabled=true;
-  addChat(text);const ownerId=state.user?.role==='consumer'?state.user.id:null;
+  const userBubble=addChat(text,'user',channel,new Date().toISOString());const ownerId=state.user?.role==='consumer'?state.user.id:null;
   try{
     const r=await api(channel==='shopping'?'/store/agent/chat':'/store/agent/support',{method:'POST',body:JSON.stringify({message:text,region:state.region,language:state.lang,conversation_id:state.conversations[channel]||undefined,order_id:orderId,...(channel==='support'?{email:state.user.email}:{})})});
     if(version!==state.identityVersion)return;
     if(r.data.conversation_id){state.conversations[channel]=r.data.conversation_id;localStorage.setItem(`atlas_conversation_${state.user.id}_${channel}`,r.data.conversation_id)}
-    const d=document.createElement('div');d.className='chat assistant';
-    const strategyLabel=r.data.strategy==='qwen'?'千问模型':r.data.strategy==='direct'?'规则直答':'本地兜底';
-    d.textContent=r.data.message;
+    if(r.data.user_created_at)setChatTime(userBubble,r.data.user_created_at);
+    const d=addChat(r.data.message,'assistant',channel,r.data.created_at);
     appendChatProducts(d,r.data.products,r.data.bundle_quote);
     appendBundleQuote(d,r.data.bundle_quote);
-    const trace=document.createElement('small');trace.className='agent-trace';
-    trace.textContent=`✓ 处理方式：${strategyLabel} · ${r.data.trace.join(' · ')}`;d.appendChild(trace);
-    chatMessages(channel).appendChild(d);
-    attachAgentFeedback(d,r.data.run_id,ownerId);chatMessages(channel).scrollTop=chatMessages(channel).scrollHeight;
-  }catch(e){if(version===state.identityVersion&&e.name!=='AbortError')addChat(e.message||'暂时无法连接客服，请稍后再试。','assistant',channel)}
+    attachAgentFeedback(d,r.data.run_id,ownerId);scrollToChatReply(d,channel);
+  }catch(e){if(version===state.identityVersion&&e.name!=='AbortError')addChat(e.status?e.message:'暂时无法连接客服，请稍后再试。','assistant',channel,new Date().toISOString())}
   finally{if(version===state.identityVersion){state.chatBusy=false;$('#chat-form button').disabled=false}}
 }
 async function applyAuth(data){

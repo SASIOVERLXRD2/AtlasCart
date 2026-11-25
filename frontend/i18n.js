@@ -139,7 +139,7 @@ const localeText = {
   '商品导购':['Shopping assistant','商品相談'],'售后客服':['Order support','注文サポート'],'Atlas 商品导购':['Atlas Shopping Assistant','Atlas 商品アシスタント'],'Atlas 售后客服':['Atlas Order Support','Atlas 注文サポート'],
   '商品选购与预算建议':['Product and budget advice','商品選びと予算の相談'],'订单物流与退货退款':['Orders, shipping and returns','注文・配送・返品'],
   '描述你的购物需求…':['What are you shopping for?','お探しの商品を教えてください…'],'输入平台订单号或运单号…':['Enter order or tracking number…','注文番号・追跡番号を入力…'],
-  '日本短途旅行背包':['Backpack for a short trip to Japan','日本旅行用バックパック'],'适合通勤的降噪耳机':['Headphones for commuting','通勤用ヘッドホン'],
+  '暂时无法连接客服，请稍后再试。':['Unable to connect. Please try again.','接続できません。しばらくしてから再度お試しください。'],
   '我要退货':['Request a return','返品したい'],'查询退款进度':['Check refund status','返金状況を確認'],'发送消息':['Send message','メッセージを送信'],'关闭客服':['Close assistant','相談を閉じる'],
   '创建消费者账号':['Create your account','アカウントを作成'],'登录 AtlasCart':['Sign in to AtlasCart','AtlasCart にログイン'],
   '跨越边界，发现日常好物。':['Find everyday favorites across borders.','国境を越えて、お気に入りに出会う。'],
@@ -285,6 +285,7 @@ function applyLocale() {
   document.title=state.view==='auth'?`${t(location.hash==='#auth/register'?'注册':'登录')} · AtlasCart`:`AtlasCart · ${t('跨境好物')}`;
   $('#region-select').value=state.region;
   localizePage();
+  $$('.chat-time').forEach(time=>setChatTime(time.parentElement,time.dateTime));
 }
 function bindLocale() {
   applyLocale();

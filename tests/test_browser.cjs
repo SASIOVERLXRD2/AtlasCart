@@ -308,12 +308,27 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
       await page.waitForFunction(()=>!state.chatBusy);
       return {data,reply:page.locator('#chat-messages .assistant').last()};
     }
+    async function checkChatTimes(channel,data){
+      const messages=page.locator(`[data-chat-messages="${channel}"]`);
+      const pair=await messages.locator('.chat-time').evaluateAll(times=>times.slice(-2).map(time=>({
+        value:time.dateTime,text:time.textContent,title:time.title,label:time.getAttribute('aria-label')
+      })));
+      assert.equal(pair.length,2);
+      if(data)assert.deepEqual(pair.map(time=>time.value),[data.user_created_at,data.created_at]);
+      for(const time of pair){
+        assert.ok(Number.isFinite(Date.parse(time.value)));
+        assert.equal(time.label,time.title);
+        assert.ok(time.title.length>time.text.length);
+      }
+      assert.equal(await messages.locator('.agent-trace').count(),0);
+      assert.doesNotMatch(await messages.innerText(),/处理方式：/);
+    }
     async function checkOpenBudget(scenario,text,historyTurns,expected){
       const {data,reply}=await guideTurn(text);
       assert.equal(data.memory.history_turns,historyTurns);
       assert.equal(data.strategy,'qwen');
       assert.deepEqual(data.products.map(item=>[item.id,item.currency,item.price]),expected);
-      await reply.locator('.agent-trace').filter({hasText:'千问模型'}).waitFor();
+      await checkChatTimes('shopping',data);
       assert.match(await reply.innerText(),/单独备选/);
       assert.equal(await reply.locator('.chat-quote').count(),0);
       await drawerSettled();await screenshot('guide-open-budget-'+scenario);
@@ -344,7 +359,7 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
       const {data,reply}=await guideTurn(prompt);
       assert.equal(data.strategy,'direct');assert.equal(data.retrieval_source,'clarification');
       assert.deepEqual(data.products,[]);assert.match(await reply.innerText(),/预算币种与收货市场不一致/);
-      assert.match(await reply.locator('.agent-trace').innerText(),/规则直答/);
+      await checkChatTimes('shopping',data);
       assert.equal(await reply.locator('[data-chat-product],.chat-quote').count(),0);
       await drawerSettled();await screenshot('guide-open-budget-'+label);
       await page.click('#close-guide');
@@ -584,8 +599,8 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await logout();await login('demo@example.com','demo1234');
     assert.deepEqual(await chat('SF2026101300这个是运单号我要退货','support'),[]);
     assert.match(await page.locator('#support-messages .assistant').last().innerText(),new RegExp(`已通过运单号 SF2026101300.*${orderId}`));
-    await page.click('#open-support');await screenshot('support-desktop');
-    await page.setViewportSize({width:390,height:844});await screenshot('support-mobile');
+    await page.click('#open-support');await drawerSettled();await screenshot('support-desktop');
+    await page.setViewportSize({width:390,height:844});await drawerSettled();await timeout(350);await screenshot('support-mobile');
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     await page.setViewportSize({width:1280,height:720});await page.click('#close-guide');
     await page.route('**/map/config',route=>route.fulfill({json:{data:{js_key:'offline-test',security_code:''}}}));
@@ -794,6 +809,86 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.match(await refundedOrder.locator('.return-progress').innerText(),/已退款/);
     assert.doesNotMatch(await refundedOrder.locator('.return-progress').innerText(),/已拒绝/);
     await screenshot('consumer-refunded-mobile');
+    await page.click('[data-view="store"]');await page.setViewportSize({width:1280,height:800});
+    await page.fill('#search-input','没有匹配的快捷问题测试');await page.click('#search-btn');
+    await page.waitForFunction(()=>!state.products.length);
+    let {data:list,reply:listReply}=await guideTurn('罗列所有三百快以下的东西');
+    assert.equal(list.retrieval_source,'catalog_list');
+    assert.equal(list.strategy,'direct');
+    assert.ok(list.match_count>20);
+    assert.equal(list.products.length,20);
+    assert.deepEqual(await listReply.locator('[data-chat-product]').allTextContents(),list.products.map(p=>p.title));
+    assert.match(await listReply.locator('.chat-text').innerText(),new RegExp(`共找到 ${list.match_count} 件.*前 20 件`));
+    await checkChatTimes('shopping',list);
+    await page.waitForFunction(()=>document.querySelectorAll('#chat-suggestions button').length===2);
+    const cnCatalog=(await (await fetch(api+'/store/products?sort=rating')).json()).data;
+    const cnHints=cnCatalog.filter(p=>p.stock>0).slice(0,2).map(p=>p.title);
+    assert.deepEqual(await page.locator('#chat-suggestions button').allTextContents(),cnHints);
+    await drawerSettled();await screenshot('chat-catalog-desktop');
+    await page.setViewportSize({width:390,height:844});await drawerSettled();await timeout(350);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    assert.equal(await listReply.evaluate(el=>el.scrollWidth>el.clientWidth),false);
+    assert.equal(await listReply.locator('.chat-products-scroll').evaluate(el=>el.scrollHeight>el.clientHeight&&el.scrollWidth===el.clientWidth),true);
+    await screenshot('chat-catalog-mobile');
+    const firstAdd=listReply.locator('[data-chat-add]').first();
+    const countBefore=Number(await page.locator('#cart-count').innerText());
+    await firstAdd.press('Enter');
+    await page.waitForFunction(count=>Number(document.querySelector('#cart-count').textContent)===count, countBefore+1);
+    await listReply.locator('[data-chat-product]').first().press('Enter');
+    await page.waitForSelector('.product-detail-facts');
+    assert.equal(await page.locator('#modal-content h2').innerText(),list.products[0].title);
+    await page.click('#detail-close');
+    const future=new Date(Date.now()+86400000);
+    await page.clock.setFixedTime(future);
+    await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady);
+    await page.click('#open-guide');
+    assert.deepEqual(await listReply.locator('[data-chat-product]').allTextContents(),list.products.map(p=>p.title));
+    assert.equal(await listReply.locator('.chat-text').innerText(),list.message);
+    await checkChatTimes('shopping',list);
+    assert.equal(await listReply.locator('time').evaluate(time=>time.textContent===new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short'}).format(new Date(time.dateTime))),true);
+    await page.clock.setFixedTime(new Date());
+    await page.click('#close-guide');
+    const prompt='适合通勤的降噪耳机';
+    const active=await guideTurn(prompt);
+    assert.deepEqual(active.data.products.map(p=>p.id),[5]);
+    await checkChatTimes('shopping',active.data);
+    await drawerSettled();await screenshot('chat-headphones-active-mobile');
+    await page.click('#close-guide');
+    const merchant=(await (await fetch(api+'/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({email:'merchant@example.com',password:'merchant1234'})})).json()).data;
+    const changeStatus=await fetch(api+'/merchant/products/5/status',{method:'PATCH',
+      headers:{'Content-Type':'application/json',Authorization:`Bearer ${merchant.token}`},
+      body:JSON.stringify({status:'DRAFT',expected_version:active.data.products[0].version})});
+    assert.equal(changeStatus.status,200);
+    const draft=await guideTurn(prompt);
+    assert.equal(draft.data.match_status,'no_match');assert.deepEqual(draft.data.products,[]);
+    assert.doesNotMatch(await draft.reply.innerText(),/草稿|库存|哪类商品|处理方式/);
+    await page.waitForFunction(()=>document.querySelectorAll('#chat-suggestions button').length===2);
+    for(const title of await page.locator('#chat-suggestions button').allTextContents())assert.doesNotMatch(title,/降噪蓝牙耳机/);
+    await drawerSettled();await screenshot('chat-headphones-unavailable-mobile');
+    await page.click('#close-guide');
+    for(const [region,locale] of [['US','en-US'],['JP','ja-JP']]){
+      await page.selectOption('#region-select',region);
+      await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+      await page.click('#open-guide');
+      const hints=(await (await fetch(`${api}/store/products?region=${region}&lang=${locale.slice(0,2)}&sort=rating`)).json()).data
+        .filter(p=>p.stock>0).slice(0,2).map(p=>p.title);
+      await page.waitForFunction(()=>document.querySelectorAll('#chat-suggestions button').length===2);
+      assert.deepEqual(await page.locator('#chat-suggestions button').allTextContents(),hints);
+      assert.equal(await draft.reply.locator('time').evaluate((time,locale)=>time.textContent===new Intl.DateTimeFormat(locale,{timeStyle:'short'}).format(new Date(time.dateTime)),locale),true);
+      await page.click('#close-guide');
+    }
+    await page.click('#open-support');
+    await checkChatTimes('support');
+    await page.route('**/store/agent/support',route=>route.abort('failed'));
+    const beforeError=await page.evaluate(()=>Date.now());
+    await page.fill('#chat-input','返金状況を確認');await page.click('#chat-form button');
+    await page.waitForFunction(()=>!state.chatBusy);
+    await checkChatTimes('support');
+    const localError=page.locator('#support-messages .assistant').last();
+    assert.match(await localError.innerText(),/接続できません/);
+    assert.ok(Date.parse(await localError.locator('time').getAttribute('datetime'))>=beforeError);
+    await drawerSettled();await screenshot('chat-support-error-mobile');
     assert.deepEqual(errors,[]);
     console.log('Browser regression passed: open-budget recommendations with and without glass history, linked guide recommendations outside search results, history links after reload, product deep links in a new tab and after refresh, unavailable product notice, standalone auth routes and refresh, CAPTCHA, 2-second autoplay and pointer-following drag without accidental clicks, isolated guide/support sessions and reload, exact owned tracking lookup, delivered map endpoint and Bezier controls, eight workbench routes, chart pixels, gallery, comparison, private search, roles, cart/order, favorites, review/reply, stale responses, cross-tab identity, revoked sessions and mobile layout.');
   }finally{if(browser)await browser.close();child.kill('SIGTERM')}

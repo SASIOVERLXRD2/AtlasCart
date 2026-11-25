@@ -764,6 +764,7 @@ class CommerceApiTest(unittest.TestCase):
         for prompt, region, lang, currency, limit, expected in (
             ('预算256.03元可以买什么', 'CN', 'zh', 'CNY', 25603, [3, 4, 54]),
             ('What can I buy for $36?', 'US', 'en', 'USD', 3600, [1, 3, 4]),
+            ('What can I buy under $36?', 'US', 'en', 'USD', 3599, [1, 3, 4]),
             ('予算3000円で何が買えますか？', 'JP', 'ja', 'JPY', 3000, [54]),
         ):
             with self.subTest(region=region), \
@@ -1011,6 +1012,122 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(empty['products'], [])
         self.assertEqual(empty['retrieval_source'], 'clarification')
 
+    def test_chat_experience_model_copy_uses_only_final_cards(self):
+        with patch.object(app_module, 'qwen_chat', return_value=json.dumps({
+                'status': 'matched', 'product_ids': [54, 54, True, 51, 49, 4, 9999], 'message': '虚构商品'})):
+            result = self.bundle_chat('想买份礼物')
+        self.assertEqual(result['match_status'], 'matched')
+        self.assertEqual([item['id'] for item in result['products']], [54, 51, 49])
+        copy = result['message']
+        self.assertEqual(sorted(result['products'], key=lambda p: copy.index(p['title'])), result['products'])
+        self.assertNotIn('虚构商品', copy)
+        self.assertNotIn('折叠速干旅行毛巾', copy)
+        saved = self.client.get(f"/api/v1/store/agent/conversations/{result['conversation_id']}").json()['data']['messages'][-1]
+        self.assertEqual((saved['content'], saved['products']), (copy, result['products']))
+
+    def test_chat_experience_complete_catalog_exact_market_and_history(self):
+        with app_module.db() as conn:
+            conn.executemany('UPDATE products SET price_cny=? WHERE id=?', [(30000, 1), (30001, 3), (25603, 50), (25604, 51)])
+            conn.execute("UPDATE products SET status='DRAFT' WHERE id=53")
+            conn.execute("UPDATE products SET stock=0 WHERE id=54")
+        conn.close()
+        with patch.object(app_module, 'qwen_chat', side_effect=AssertionError('Catalog lists do not need the model')):
+            for text, region, language, limit, market in (
+                ('罗列所有三百块以下的东西', 'CN', 'zh', 30000, 'CN'),
+                ('罗列所有三百快以下的东西', 'CN', 'zh', 30000, 'CN'),
+                ('请列出所有售价在三百块以下的东西', 'CN', 'zh', 30000, 'CN'),
+                ('列出全部256.03元以内的商品', 'CN', 'zh', 25603, 'CN'),
+                ('Could you show me all items priced under $42?', 'US', 'en', 4199, 'US'),
+                ('Show all products under 42 dollars, ship to the US', 'CN', 'en', 4199, 'US'),
+                ('予算3000円以下の商品をすべて表示して', 'JP', 'ja', 3000, 'JP'),
+            ):
+                with self.subTest(text=text):
+                    catalog = self.client.get(f'/api/v1/store/products?region={market}&lang={language}').json()['data']
+                    matches = sorted((p for p in catalog if p['stock'] > 0 and p['price'] <= limit),
+                                     key=lambda p: (p['price'], p['id']))
+                    result = self.bundle_chat(text, region=region, language=language)
+                    self.assertEqual((result['retrieval_source'], result['intent']['region']), ('catalog_list', market))
+                    self.assertEqual((result['match_count'], result['products']), (len(matches), matches[:20]))
+                    self.assertEqual(sorted(result['products'], key=lambda p: result['message'].index(p['title'])), matches[:20])
+                    if len(matches) > 20:
+                        self.assertIn('20', result['message'])
+                    if market == 'CN' and limit == 30000:
+                        self.assertIn(1, [p['id'] for p in matches])
+                        self.assertNotIn(3, [p['id'] for p in matches])
+            result = self.bundle_chat('列出全部商品')
+            shown = result['products'][0]
+            with app_module.db() as conn:
+                conn.execute('UPDATE products SET stock=0 WHERE id=?', (shown['id'],))
+            conn.close()
+            saved = self.client.get(f"/api/v1/store/agent/conversations/{result['conversation_id']}").json()['data']['messages'][-1]
+            self.assertEqual(saved['products'], result['products'][1:])
+            self.assertNotIn(shown['title'], saved['content'])
+            self.assertIn('当时共有', saved['content'])
+            conflict = self.bundle_chat('List all products under $50')
+            self.assertEqual((conflict['match_status'], conflict['match_count'], conflict['products']), ('need_clarification', None, []))
+            self.assertIn('币种', conflict['message'])
+            invalid = self.bundle_chat('List all products under ¥1.01', region='JP', language='en')
+            self.assertEqual((invalid['match_status'], invalid['match_count']), ('need_clarification', None))
+            for text, ids in (('展示全部防水背包', [1]), ('列出所有快充数据线', []),
+                              ('List all noise-cancelling headphones', [5]),
+                              ('列出全部售价在500元以下的防水背包和降噪耳机', [1, 5]), ('全商品を表示', None)):
+                result = self.bundle_chat(text)
+                self.assertEqual(result['retrieval_source'], 'catalog_list')
+                if ids is not None:
+                    self.assertEqual([p['id'] for p in result['products']], ids)
+                    self.assertEqual(result['match_count'], len(ids))
+
+    def test_chat_experience_active_headphones_match_without_key(self):
+        with patch.object(app_module, 'qwen_chat', side_effect=AssertionError('Explicit headphones are matched locally')):
+            for text in ('适合通勤的降噪耳机', '在地铁上听歌想隔绝噪音', 'Noise-cancelling headsets for commuting',
+                         'ノイズキャンセリングイヤホンを探しています'):
+                result = self.bundle_chat(text)
+                self.assertEqual(result['match_status'], 'matched')
+                self.assertEqual([p['id'] for p in result['products']], [5])
+            for text in ('耳机预算300元', '找适合通勤的处方药', '我想找耳机保护壳', '想买降噪耳机，预算300快以下'):
+                result = self.bundle_chat(text)
+                self.assertEqual((result['match_status'], result['products']), ('no_match', []))
+
+    def test_chat_experience_draft_headphones_and_genuine_clarification(self):
+        with app_module.db() as conn:
+            conn.execute("UPDATE products SET status='DRAFT' WHERE id=5")
+        conn.close()
+        with patch.object(app_module, 'qwen_chat', return_value='{"status":"matched","product_ids":[5,1]}') as model:
+            result = self.bundle_chat('适合通勤的降噪耳机')
+            model.assert_not_called()
+        self.assertEqual((result['match_status'], result['products']), ('no_match', []))
+        self.assertIn('暂时没有符合', result['message'])
+        for absent in ('草稿', '库存', '哪类商品', '/#product/5'):
+            self.assertNotIn(absent, result['message'])
+        unclear = self.bundle_chat('我还没想好要买什么')
+        self.assertEqual((unclear['match_status'], unclear['strategy'], unclear['products']), ('need_clarification', 'local_fallback', []))
+        with patch.object(app_module, 'qwen_chat', return_value='{"status":"matched","product_ids":[5,99999]}'):
+            invalid = self.bundle_chat('我还没想好要买什么')
+        self.assertEqual((invalid['match_status'], invalid['products']), ('need_clarification', []))
+
+    def test_chat_experience_utc_times_on_success_and_history(self):
+        def check(data):
+            received, answered = [datetime.fromisoformat(data[key]) for key in ('user_created_at', 'created_at')]
+            self.assertEqual((received.utcoffset(), answered.utcoffset()), (timedelta(0), timedelta(0)))
+            self.assertLess(received, answered)
+            if data['conversation_id']:
+                history = self.client.get(f"/api/v1/store/agent/conversations/{data['conversation_id']}").json()['data']
+                self.assertEqual([row['created_at'] for row in history['messages'][-2:]], [data['user_created_at'], data['created_at']])
+                self.assertEqual(history['updated_at'], data['created_at'])
+
+        for text in ('背包', '列出全部商品', '耳机预算一元', 'What is the shipping cost to Japan?',
+                     '我要退货', '预算300美元可以买什么？', '两件背包，一件耳机，500元', '我还没想好要买什么'):
+            with self.subTest(text=text):
+                check(self.bundle_chat(text))
+        for text in ('我要退货', '想买耳机'):
+            check(self.ask_support({'message': text}).json()['data'])
+        anonymous = self.client.post('/api/v1/store/agent/chat', headers={'Authorization': ''}, json={'message': '背包'}).json()['data']
+        self.assertIsNone(anonymous['conversation_id'])
+        check(anonymous)
+        error = self.client.post('/api/v1/store/agent/support', json={'message': '我要退货', 'email': 'wrong@example.com'})
+        self.assertEqual(error.status_code, 403)
+        self.assertNotIn('created_at', error.json())
+
     def test_guide_product_links_restore_current_catalog_and_omit_unpublished_products(self):
         result = self.client.post('/api/v1/store/agent/chat', json={'message': '轻量防水旅行背包'}).json()['data']
         self.assertEqual([p['id'] for p in result['products']], [1])
@@ -1023,6 +1140,7 @@ class CommerceApiTest(unittest.TestCase):
         linked_product = messages[-1]['products'][0]
         self.assertEqual(linked_product['url'], '/#product/1')
         self.assertEqual(linked_product['currency'], 'USD')
+        self.assertIn(linked_product['title'], messages[-1]['content'])
         self.assertEqual(linked_product, self.client.get('/api/v1/store/products/1?region=US&lang=en').json()['data'])
         saved = self.client.patch('/api/v1/merchant/products/1', headers=self.merchant_headers,
             json={'expected_version': linked_product['version'], 'price_cny': 32900}).json()['data']
@@ -1033,6 +1151,7 @@ class CommerceApiTest(unittest.TestCase):
         unavailable = self.client.get(f'/api/v1/store/agent/conversations/{cid}').json()['data']['messages'][-1]
         self.assertEqual(unavailable['products'], [])
         self.assertEqual(unavailable['metadata']['products'], [1])
+        self.assertNotIn(result['products'][0]['title'], unavailable['content'])
         self.assertEqual(self.client.get('/api/v1/store/products/1').status_code, 404)
         self.assertEqual(self.client.get(f'/api/v1/store/agent/conversations/{cid}?region=INVALID').status_code, 400)
         support = self.ask_support({'message': '我要退货'}).json()['data']
