@@ -7,7 +7,7 @@ const {chromium} = require('playwright');
 const root = path.resolve(__dirname, '..');
 const python = process.env.PYTHON || 'python3';
 const pythonServer = `
-import json, threading, tempfile, socket, base64, struct, zlib, hashlib, os
+import json, threading, tempfile, socket, base64, struct, zlib, hashlib, os, io
 os.environ['LANGFUSE_TRACING_ENABLED'] = 'false'
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -15,13 +15,19 @@ import uvicorn
 import httpx
 import backend.app as api
 from backend import integrations
-def offline_model(messages, **kwargs):
- if kwargs.get('usage') is not None:
-  kwargs['usage'].update(model='browser-test-model',source='provider',prompt_tokens=300,completion_tokens=132,total_tokens=432)
- if messages[-1]['content'].splitlines()[0] == '用户：我的预算就三百块可以买什么':
-  assert len(messages) == 2 and '300.0 CNY' in messages[0]['content']
+def offline_text(messages):
+ question = messages[-1]['content'].splitlines()[0]
+ assert question not in {'用户：预算300美元可以买什么？', '用户：What can I buy for $300?'}
+ limits = {'用户：我的预算就三百块可以买什么': 30000, '用户：我就三百块钱，能买什么？': 30000,
+           '用户：预算256.03元可以买什么': 25603}
+ if question in limits:
+  limit = limits[question]
+  assert len(messages) == 2 and f'{limit} CNY' in messages[0]['content']
   candidates = json.loads(messages[-1]['content'].splitlines()[-1].split('：', 1)[1])
-  assert candidates and all(p['currency'] == 'CNY' and p['price'] <= 30000 for p in candidates)
+  assert candidates and all(p['currency'] == 'CNY' and p['price'] <= limit for p in candidates)
+  if limit == 25603:
+   assert {p['price'] for p in candidates if p['id'] in {49,50,51}} == {25602,25603}
+   return '{"product_ids":[51,50,49]}'
   return '{"product_ids":[54,1,5,999999]}'
  if '商品资料草稿' in messages[0]['content']:
   return json.dumps({'description':'用于浏览器验证的跨境商品，具体使用条件请向商家确认。',
@@ -29,7 +35,12 @@ def offline_model(messages, **kwargs):
    'description_translations':{'en':'A cross-border test item. Confirm usage requirements with the merchant.',
     'ja':'テスト用の越境商品です。使用条件は販売者にご確認ください。'}},ensure_ascii=False)
  return '请告诉我你的预算和用途。'
-api.qwen_chat = offline_model
+def offline_model(request, **kwargs):
+ messages = json.loads(request.data)['messages']
+ return io.BytesIO(json.dumps({'model':'browser-test-model',
+  'usage':{'prompt_tokens':300,'completion_tokens':132,'total_tokens':432},
+  'choices':[{'message':{'content':offline_text(messages)}}]}).encode())
+integrations.urlopen = offline_model
 integrations.QWEN_API_KEY = 'browser-test-key'
 async def bundle_model(self, url, *, json, **kwargs):
  import json as serializer
@@ -63,6 +74,7 @@ with tempfile.TemporaryDirectory() as directory:
  conn=api.db()
  conn.execute('UPDATE products SET images=? WHERE id=1',(json.dumps([png(c) for c in ((36,112,112),(225,156,102),(169,185,202))]),))
  conn.execute("UPDATE products SET title='耐热玻璃杯（旅行便携咖啡滤杯）' WHERE id=6")
+ conn.executemany('UPDATE products SET price_cny=? WHERE id=?', [(25602,49),(25603,50),(25604,51)])
  # Synthetic Taobao snapshots exist only in the disposable test database.
  for i in range(2):
   offer=api.TaobaoOffer(title=f'淘宝背包测试样品{i+1}',shop_name='浏览器测试店铺',
@@ -287,32 +299,48 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
       await page.click('#close-guide');return cards;
     }
     const drawerSettled=()=>page.waitForFunction(()=>Math.abs(document.querySelector('#guide-drawer').getBoundingClientRect().right-innerWidth)<1);
-    async function checkOpenBudget(scenario,historyTurns){
+    async function guideTurn(text){
       await page.click('#open-guide');
-      await page.fill('#chat-input','我的预算就三百块可以买什么');
+      await page.fill('#chat-input',text);
       const sent=page.waitForResponse(response=>response.url().endsWith('/store/agent/chat')&&response.request().method()==='POST');
       await page.click('#chat-form button');
       const data=(await (await sent).json()).data;
+      await page.waitForFunction(()=>!state.chatBusy);
+      return {data,reply:page.locator('#chat-messages .assistant').last()};
+    }
+    async function checkOpenBudget(scenario,text,historyTurns,expected){
+      const {data,reply}=await guideTurn(text);
       assert.equal(data.memory.history_turns,historyTurns);
       assert.equal(data.strategy,'qwen');
-      assert.deepEqual(data.products.map(item=>[item.id,item.currency,item.price]),[[54,'CNY',4900],[1,'CNY',26900]]);
-      const reply=page.locator('#chat-messages .assistant').last();
+      assert.deepEqual(data.products.map(item=>[item.id,item.currency,item.price]),expected);
       await reply.locator('.agent-trace').filter({hasText:'千问模型'}).waitFor();
       assert.match(await reply.innerText(),/单独备选/);
       assert.equal(await reply.locator('.chat-quote').count(),0);
       await drawerSettled();await screenshot('guide-open-budget-'+scenario);
-      const option=reply.locator('[data-chat-product="54"]');
-      assert.equal(await option.getAttribute('href'),'/#product/54');
+      const first=data.products[0],option=reply.locator(`[data-chat-product="${first.id}"]`);
+      assert.equal(await option.getAttribute('href'),`/#product/${first.id}`);
+      assert.match(await reply.locator('.mini-product').first().innerText(),new RegExp((first.price/100).toFixed(2)));
       await option.click();await page.waitForSelector('.product-detail-facts');
-      assert.equal(await page.locator('#modal-content h2').innerText(),'园艺浇水壶');
+      assert.equal(await page.locator('#modal-content h2').innerText(),first.title);
       await page.click('#detail-close');
     }
-    await checkOpenBudget('blank',0);
+    const budgetOptions=[[54,'CNY',4900],[1,'CNY',26900]];
+    await checkOpenBudget('blank','我的预算就三百块可以买什么',0,budgetOptions);
     await login('demo@example.com','demo1234');
     await page.setViewportSize({width:1280,height:960});
     assert.ok((await chat('我想看看耐热玻璃杯')).some(text=>text.includes('耐热玻璃杯')));
-    await checkOpenBudget('glass-history',1);
+    await checkOpenBudget('glass-history','我就三百块钱，能买什么？',1,budgetOptions);
     await page.setViewportSize({width:1280,height:720});
+    await checkOpenBudget('exact-cents','预算256.03元可以买什么',2,[[50,'CNY',25603],[49,'CNY',25602]]);
+    for(const [prompt,label] of [['预算300美元可以买什么？','currency-zh'],['What can I buy for $300?','currency-en']]){
+      const {data,reply}=await guideTurn(prompt);
+      assert.equal(data.strategy,'direct');assert.equal(data.retrieval_source,'clarification');
+      assert.deepEqual(data.products,[]);assert.match(await reply.innerText(),/预算币种与收货市场不一致/);
+      assert.match(await reply.locator('.agent-trace').innerText(),/规则直答/);
+      assert.equal(await reply.locator('[data-chat-product],.chat-quote').count(),0);
+      await drawerSettled();await screenshot('guide-open-budget-'+label);
+      await page.click('#close-guide');
+    }
     for(let i=0;i<8;i++){
       await page.fill('#search-input',`账号A查询${i}`);await page.click('#search-btn');
       await page.waitForFunction(q=>state.searchHistory[0]?.query===q,`账号A查询${i}`);

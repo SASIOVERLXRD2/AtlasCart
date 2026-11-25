@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
 from backend import integrations, observability
-from backend.checkout import CartItemIn
+from backend.checkout import CURRENCY_TOKEN, CartItemIn, parse_budget
 from backend.guide import match_score
 from backend.support import DESTINATION, LANDED_COST, MARKETS, SHIPPING_PRICE, shipping_destinations
 
@@ -26,17 +26,13 @@ BUNDLE = re.compile(
     r"組み合わせ|まとめ買い|総予算|必須|"
     r"\b(?:bundle|pair with|all[- ]in|overall budget|total (?:budget|price|cost)|must[- ]have|must include|required)\b", re.I,
 )
-CURRENCY = r"US\$|USD|美元|美金|CNY|RMB|人民币|JPY|日元|円|元|\$|¥"
 MONEY = re.compile(
     rf"(?:(?:总预算|预算总额|预算|总价|総予算|予算)\s*(?:是|为|不超过|上限|(?:降低|降|提高|调整|改)(?:到|至|为|成))?\s*:?\s*|"
     rf"\b(?:(?:overall|total)\s+budget|budget|no more than|at most|up to|under|max(?:imum)?)\s*(?:of |is |under )?:?\s*)?"
-    rf"(?P<prefix>{CURRENCY})?\s*(?P<amount>\d+(?:\.\d+)?)\s*(?P<suffix>{CURRENCY})?"
+    rf"(?P<prefix>{CURRENCY_TOKEN})?\s*(?P<amount>\d+(?:\.\d+)?)\s*(?P<suffix>{CURRENCY_TOKEN})?"
     r"(?:\s*(?:以内|以下|まで|max\b))?", re.I,
 )
 MONEY_CLAUSE = re.compile(r"预算|予算|总价|以内|以下|\b(?:budget|under|up to|at most|no more than|max(?:imum)?)\b", re.I)
-CURRENCIES = {"$": "USD", "us$": "USD", "usd": "USD", "美元": "USD", "美金": "USD",
-              "cny": "CNY", "rmb": "CNY", "人民币": "CNY", "元": "CNY",
-              "jpy": "JPY", "日元": "JPY", "円": "JPY"}
 PREFERENCE = re.compile(r"^(?:优先|最好(?:是|有)?|prefer(?:ably)?\s+|optional\s+)|(?:优先|可选|(?:\s+if possible|\s+preferred|\s+optional))$", re.I)
 REQUIRED = re.compile(r"^(?:必选|必须(?:要|有|包含)?|必买|必須|must (?:have|include) |required )\s*|(?:必选|必买|必須|必须要有|\s+required|\s+is a must)$", re.I)
 REQUEST = re.compile(
@@ -136,13 +132,12 @@ def parse_policy(text, region, currencies, minor_units, catalog):
             continue
         money = MONEY.fullmatch(clause)
         if money and (money["prefix"] or money["suffix"] or MONEY_CLAUSE.search(clause)):
-            specified = {CURRENCIES.get(unit.casefold(), currency) for unit in (money["prefix"], money["suffix"]) if unit}
-            if (specified and specified != {currency}) or ("¥" in (money["prefix"], money["suffix"]) and currency == "USD"):
-                return None, "currency"
-            amount = Decimal(money["amount"]) * minor_units[currency]
-            if amount != amount.to_integral_value() or amount <= 0 or (policy.budget is not None and amount != policy.budget):
+            amount, issue = parse_budget(Decimal(money["amount"]), (money["prefix"], money["suffix"]), currency, minor_units[currency])
+            if issue:
+                return None, issue
+            if policy.budget is not None and amount != policy.budget:
                 return None, "budget"
-            policy.budget = int(amount)
+            policy.budget = amount
             continue
         if MONEY_CLAUSE.search(clause):
             return None, "budget"

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal
+
+from backend.checkout import CURRENCY_TOKEN
 
 
 # These describe many departments; alone they are not a product subject.
@@ -16,12 +19,12 @@ BUDGET_PREFIX = r"(?:预算|予算)\s*(?:就(?:是)?|只有|是|为|在|不超�
 AMOUNT = r"\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千]+"
 MONEY_UNIT = r"块钱?|人民币|美元|日元|元|円|CNY|USD|JPY"
 OPEN_QUESTION = re.compile(
-    r"(?:还)?(?:可以|能够?|够)?买(?:到|点|些)?什么(?:东西|商品)?|有什么(?:可以买|能买|推荐的?)|"
+    r"(?:还)?(?:可以|能够?|够)?(?:买(?:到|点|些)?|推荐(?:点|些)?)什么(?:东西|商品)?|有什么(?:可以买|能买|推荐)的?|"
     r"\bwhat (?:can|could) i buy\b|何[がを]買えますか", re.I,
 )
 OPEN_LIMIT = re.compile(
-    rf"(?:我(?:的)?\s*)?(?:(?:{BUDGET_PREFIX})|只有)?\s*[¥￥$]?\s*({AMOUNT})"
-    rf"\s*(?:{MONEY_UNIT})?\s*(?:以内|以下|で|なら)?", re.I,
+    rf"(?:我(?:的)?\s*)?(?:{BUDGET_PREFIX}|只有|就有?|有)?\s*(?P<prefix>{CURRENCY_TOKEN})?\s*(?P<amount>{AMOUNT})"
+    rf"\s*(?P<suffix>{CURRENCY_TOKEN}|块钱?)?\s*(?:的?预算)?\s*(?:以内|以下|で|なら)?", re.I,
 )
 
 
@@ -65,8 +68,6 @@ def retrieve(text: str, catalog: list[dict], history: list[dict]) -> tuple[list[
 
     # Ignore a rejected topic when the user explicitly switches products.
     query = positive_query(text)
-    if (open_limit := open_budget_limit(text)) is not None:
-        return [], "", "open_budget", open_limit
     budget = price_limit(query)
     matches = ranked(query)
     source = "current_message"
@@ -105,23 +106,24 @@ def price_limit(text: str) -> float | None:
     budget = re.search(
         rf"(?:{BUDGET_PREFIX})\s*[¥￥$]?\s*({AMOUNT})|({AMOUNT})\s*(?:{MONEY_UNIT})?\s*(?:以内|以下)", text, re.I,
     )
-    return budget_amount(budget[1] or budget[2]) if budget else None
+    return float(budget_amount(budget[1] or budget[2])) if budget else None
 
 
-def open_budget_limit(text: str) -> float | None:
+def open_budget_terms(text: str) -> tuple[Decimal, tuple[str | None, str | None]] | None:
     parts = OPEN_QUESTION.split(text)
     if len(parts) != 2:
         return None
-    before, after = (part.strip(" ,，.。?!！？") for part in parts)
+    before, after = (part.strip(" \t\n,，、.。?!！？") for part in parts)
     if before and after:
         return None
+    # Full-match the budget clause so a product or historical reference stays in the regular guide.
     limit = OPEN_LIMIT.fullmatch(before or re.sub(r"^(?:for|with)\s+", "", after, flags=re.I))
-    return budget_amount(limit[1]) if limit else None
+    return (budget_amount(limit["amount"]), (limit["prefix"], limit["suffix"])) if limit else None
 
 
-def budget_amount(amount: str) -> float:
+def budget_amount(amount: str) -> Decimal:
     if amount[0].isdecimal():
-        return float(amount)
+        return Decimal(amount)
     digits = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
     total, digit = 0, None
     for char in amount:
@@ -130,7 +132,7 @@ def budget_amount(amount: str) -> float:
         else:
             total += (1 if digit is None else digit) * {"十": 10, "百": 100, "千": 1000}[char]
             digit = None
-    return float(total + (digit or 0))
+    return Decimal(total + (digit or 0))
 
 
 def apply_constraints(text: str, products: list[dict], budget: float | None) -> list[dict]:
