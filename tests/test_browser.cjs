@@ -27,12 +27,15 @@ def offline_model(messages, **kwargs):
 api.qwen_chat = offline_model
 integrations.QWEN_API_KEY = 'browser-test-key'
 async def bundle_model(self, url, *, json, **kwargs):
+ import json as serializer
+ policy = serializer.loads(json['messages'][1]['content'])
  tool_rounds = [message for message in json['messages'] if message['role']=='tool']
  if not tool_rounds:
   name, arguments = 'search_products', {'queries':['背包','耳机','出差配件']}
  else:
-  name, arguments = 'quote_bundle', {'items':[{'product_id':i,'quantity':1} for i in (1,5 if len(tool_rounds)==1 else 3)]}
- import json as serializer
+  required = policy['required'].get('背包', 1)
+  accessory = 5 if required==1 and len(tool_rounds)==1 else 3
+  name, arguments = 'quote_bundle', {'items':[{'product_id':1,'quantity':required},{'product_id':accessory,'quantity':1}]}
  return httpx.Response(200, request=httpx.Request('POST',url), json={
   'model':'browser-test-model','choices':[{'message':{'role':'assistant','content':None,'tool_calls':[
    {'id':f'call-{len(tool_rounds)}','type':'function','function':{'name':name,'arguments':serializer.dumps(arguments)}}]}}],
@@ -304,9 +307,46 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await page.locator('#chat-input').evaluate(input=>input.getBoundingClientRect().bottom<=innerHeight),true);
     await screenshot('guide-bundle-mobile');
     await page.setViewportSize({width:1280,height:720});
+    async function openBundleProduct(id){
+      const link=bundleMessage.locator(`[data-chat-product="${id}"]`);
+      assert.equal(await link.getAttribute('href'),`/#product/${id}`);
+      const title=await link.innerText();
+      await link.click();await page.waitForSelector('.product-detail-facts');
+      assert.equal(new URL(page.url()).hash,`#product/${id}`);
+      assert.equal(await page.locator('#modal-content h2').innerText(),title);
+      await page.click('#detail-close');
+      await page.click('#open-guide');
+    }
+    for(const id of [1,3])await openBundleProduct(id);
+    await page.click('#close-guide');
+    await chat('寄美国，预算 150 美元含税和运费，两件背包必选，一件出差配件');
+    await page.click('#open-guide');
+    const backpackCard=bundleMessage.locator('.mini-product').filter({has:page.locator('[data-chat-product="1"]')});
+    assert.match(await backpackCard.innerText(),/× 2/);
+    const addOne=backpackCard.locator('[data-chat-add="1"]');
+    assert.equal(await addOne.innerText(),'加入 1 件');
+    const cartSaved=page.waitForResponse(response=>response.url().endsWith('/store/cart')&&response.request().method()==='PUT'&&response.ok());
+    await addOne.click();await cartSaved;
+    const added=await page.evaluate(()=>api('/store/cart'));
+    assert.deepEqual(added.data.items.map(item=>[item.product.id,item.quantity]),[[1,1]]);
+    await page.click('#close-guide');
+    await page.click('#open-cart');
+    const cartCleared=page.waitForResponse(response=>response.url().endsWith('/store/cart')&&response.request().method()==='PUT'&&response.ok());
+    await page.click('[data-cart-remove="1"]');await cartCleared;
+    await page.click('#close-cart');
+    for(const [market,label] of [['US','Add 1 item'],['JP','1点追加'],['CN','加入 1 件']]){
+      await page.selectOption('#region-select',market);
+      await page.waitForFunction(()=>!document.querySelector('#region-select').disabled&&state.memoryReady);
+      await page.click('#open-guide');
+      assert.equal(await addOne.innerText(),label);
+      await page.click('#close-guide');
+    }
     await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady);
     await page.click('#open-guide');
     assert.equal(await page.locator('#chat-messages .chat-quote dt').last().innerText(),'历史到手价');
+    assert.match(await backpackCard.innerText(),/× 2/);
+    assert.equal(await addOne.innerText(),'加入 1 件');
+    for(const id of [1,3])await openBundleProduct(id);
     await page.click('#close-guide');
     const headphoneCards=await chat('我想买适合通勤的降噪耳机');assert.ok(headphoneCards.some(text=>/耳机/.test(text)),headphoneCards.join('|'));
     await page.fill('#search-input','不存在的导购链接测试商品');await page.click('#search-btn');

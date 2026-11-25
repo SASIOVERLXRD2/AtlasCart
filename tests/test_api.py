@@ -536,7 +536,91 @@ class CommerceApiTest(unittest.TestCase):
         self.assertNotIn('$1', result['message'])
         self.assertEqual(len(requests), bundle.MAX_ROUNDS)
         self.assertIn('required_items_missing', json.loads(requests[2]['messages'][-1]['content'])['errors'])
+        self.assertEqual(requests[3]['messages'][-2:], [claim, {'role': 'user', 'content': '{"errors":["quote_required"]}'}])
         self.assertIn('quote_required', result['trace'][-2])
+
+    def test_bundle_parses_shipping_and_tax_wording_and_trip_context(self):
+        search = self.bundle_tool('search', 'search_products', {'queries': ['背包', '耳机']})
+        backpack = self.bundle_tool('quote', 'quote_bundle', {'items': [{'product_id': 1, 'quantity': 1}]})
+        requested = []
+        with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), self.bundle_model(iter([search, backpack]), requested):
+            result = self.bundle_chat('寄美国，预算 100 美元含税和运费，背包必选，优先配耳机')
+        self.assertEqual(result['bundle_status'], 'verified')
+        self.assertEqual(json.loads(requested[0]['messages'][1]['content']), {
+            'region': 'US', 'currency': 'USD', 'budget_minor': 10000, 'required': {'背包': 1}, 'preferred': ['耳机'],
+        })
+        trip = '去日本出差 5 天，预算 $100 含运费和税，想要背包和耳机'
+        requested.clear()
+        with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), self.bundle_model(
+                iter([search, *([backpack] * (bundle.MAX_ROUNDS - 1))]), requested):
+            trip_result = self.bundle_chat(trip, region='US')
+        self.assertEqual(trip_result['bundle_status'], 'not_found')
+        self.assertIn('quote_bundle: required_items_missing', trip_result['trace'])
+        self.assertEqual(json.loads(requested[0]['messages'][1]['content'])['required'], {'背包': 1, '耳机': 1})
+        self.assertEqual(self.bundle_chat(trip)['bundle_issue'], 'currency')
+        self.assertEqual(self.bundle_chat(trip, region='JP')['bundle_issue'], 'currency')
+        self.assertEqual(self.bundle_chat('寄美国，' + trip, region='CN')['bundle_issue'], 'no_key')
+        self.assertEqual(self.bundle_chat('寄美国，预算 100 美元含运费，背包必选')['bundle_issue'], 'no_key')
+        self.assertEqual(self.bundle_chat('送料込み、10000 円、バックパック', region='JP')['bundle_issue'], 'no_key')
+        unknown = self.bundle_chat('寄美国，预算 100 美元含税和运费，背包必选，量子指南针必选')
+        self.assertEqual(unknown['bundle_issue'], 'requirements')
+        self.assertEqual(unknown['products'], [])
+
+    def test_bundle_localizes_product_fields_without_changing_checkout_or_history_market(self):
+        items = [{'product_id': 1, 'quantity': 1}]
+        replies = [
+            self.bundle_tool('search', 'search_products', {'queries': ['背包']}),
+            self.bundle_tool('quote', 'quote_bundle', {'items': items}),
+        ]
+        preview = self.client.post('/api/v1/store/cart/preview', json={'region': 'US', 'items': items}).json()['data']
+        for language in ('zh', 'ja', 'en'):
+            with self.subTest(language=language), patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), self.bundle_model(iter(replies), []):
+                result = self.bundle_chat('寄美国，预算 100 美元含税和运费，背包必选', region='JP', language=language)
+            expected = self.client.get(f'/api/v1/store/products/1?region=US&lang={language}').json()['data']
+            self.assertEqual(result['products'], [expected])
+            self.assertEqual(result['bundle_quote']['total'], preview['total'])
+            self.assertEqual(result['bundle_quote']['currency'], 'USD')
+            history = self.client.get(f"/api/v1/store/agent/conversations/{result['conversation_id']}?region=JP&lang={language}").json()['data']
+            saved = history['messages'][-1]
+            self.assertEqual(saved['bundle_quote'], result['bundle_quote'])
+            current = self.client.get(f'/api/v1/store/products/1?region=JP&lang={language}').json()['data']
+            self.assertEqual(saved['products'], [current])
+        english = self.client.get('/api/v1/store/products/1?region=US&lang=en').json()['data']
+        self.assertEqual(preview['items'][0]['product'], english)
+
+    def test_bundle_routes_shipping_and_browsing_without_the_model(self):
+        with patch.object(httpx.AsyncClient, 'post', side_effect=AssertionError('Unexpected model call')):
+            for text, region in (('这款背包包邮吗', 'CN'), ('寄美国运费多少钱', 'US')):
+                direct = self.bundle_chat(text)
+                self.assertEqual(direct['retrieval_source'], 'shipping_rules')
+                self.assertEqual(direct['intent']['region'], region)
+                self.assertEqual(direct['products'], [])
+                currency = app_module.REGIONS[region]['currency']
+                units = app_module.CURRENCY_MINOR_UNITS[currency]
+                preview = self.client.post('/api/v1/store/cart/preview', json={
+                    'region': region, 'items': [{'product_id': 1, 'quantity': 1}],
+                }).json()['data']
+                self.assertIn(f"{preview['shipping'] / units:.2f} {currency}", direct['message'])
+                self.assertIn(f"{app_module.FREE_SHIPPING_MINIMUM[region] / units:.2f} {currency}", direct['message'])
+            base = self.bundle_chat('组单，背包必选，耳机优先，总预算 500 元')
+            self.assertEqual(base['bundle_issue'], 'no_key')
+            def followup(text):
+                return self.client.post('/api/v1/store/agent/chat', json={
+                    'message': text, 'conversation_id': base['conversation_id'],
+                }).json()['data']
+            self.assertEqual(followup('预算 300 元？')['retrieval_source'], 'bundle')
+            single = followup('预算 300 元的背包')
+            self.assertEqual(single['retrieval_source'], 'current_message')
+            self.assertTrue(single['products'])
+            self.assertTrue(all('背包' in p['title'] and p['price'] <= 30000 for p in single['products']))
+            base = self.bundle_chat('组单，背包必选，耳机优先，总预算 500 元')
+            self.assertEqual(followup('另外算运费吗')['retrieval_source'], 'shipping_rules')
+            browse = self.bundle_chat('背包和耳机')
+            self.assertEqual(browse['strategy'], 'direct')
+            self.assertTrue(any('背包' in p['title'] for p in browse['products']))
+            self.assertTrue(any('耳机' in p['title'] for p in browse['products']))
+            self.assertNotIn('bundle_quote', browse)
+            self.assertEqual(self.bundle_chat('背包和耳机，100 美元', region='US')['bundle_issue'], 'no_key')
 
     def test_bundle_rechecks_stock_and_exact_quantity(self):
         def replies():

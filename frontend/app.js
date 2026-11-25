@@ -265,7 +265,8 @@ function appendChatProducts(container,products,quote){
   if(!products.length)return;
   const cards=document.createElement('div');cards.className='chat-products';
   const quantities=new Map(quote?.items.map(item=>[item.product_id,item.quantity]));
-  cards.innerHTML=products.map(p=>`<div class="mini-product"><div><a href="${escapeHtml(p.url)}" data-chat-product="${p.id}">${escapeHtml(p.title)}</a>${quantities.has(p.id)?` × ${quantities.get(p.id)}`:''}<br><small>${money(p.price,p.currency)}</small></div><button class="${state.user?.role==='merchant'?'hidden':''}" data-chat-add="${p.id}">加入</button></div>`).join('');
+  const addLabel=quote?'加入 1 件':'加入';
+  cards.innerHTML=products.map(p=>`<div class="mini-product"><div><a href="${escapeHtml(p.url)}" data-chat-product="${p.id}">${escapeHtml(p.title)}</a>${quantities.has(p.id)?` × ${quantities.get(p.id)}`:''}<br><small>${money(p.price,p.currency)}</small></div><button class="${state.user?.role==='merchant'?'hidden':''}" data-chat-add="${p.id}">${t(addLabel)}</button></div>`).join('');
   container.appendChild(cards);
   $$('[data-chat-product]',cards).forEach(link=>link.onclick=event=>{
     if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;

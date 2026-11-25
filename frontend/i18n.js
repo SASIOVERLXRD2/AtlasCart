@@ -74,6 +74,7 @@ const localeText = {
   '店铺':['Shop','店舗'],'规格':['Specification','仕様'],'相似依据':['Similarity','類似点'],'采集时间':['Collected at','収集日時'],'来源':['Source','出典'],
   '本平台商品':['Platform product','本サイトの商品'],'查看淘宝商品':['View on Taobao','淘宝の商品を見る'],'去淘宝查看同类商品':['Browse similar items on Taobao','淘宝の類似商品を見る'],
   '加入':['Add','追加'],'这次回答有帮助吗？':['Was this answer helpful?','この回答は役に立ちましたか？'],'有帮助':['Helpful','役に立った'],'没帮助':['Not helpful','役に立たなかった'],
+  '加入 1 件':['Add 1 item','1点追加'],
   '处理方式':['Method','処理方式'],'千问模型':['Qwen model','Qwen モデル'],'规则直答':['Rule-based answer','ルールによる回答'],'本地兜底':['Local fallback','ローカル処理'],
   '审核退货申请':['Review return','返品を審査'],'审核决定':['Decision','審査結果'],'通过':['Approve','承認'],'拒绝':['Reject','却下'],'提交审核':['Submit decision','審査結果を送信'],
   '确认模拟退款':['Confirm simulated refund','模擬返金を確認'],'退款金额按订单原支付金额处理；勾选库存回补后，订单商品会恢复到可售库存。':['Refund the original order amount. Select restock to return items to available stock.','元の支払額を返金します。在庫補充を選ぶと販売在庫に戻ります。'],

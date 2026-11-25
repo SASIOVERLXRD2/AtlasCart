@@ -50,13 +50,14 @@ CURRENCIES = {"$": "USD", "us$": "USD", "usd": "USD", "美元": "USD", "美金":
 PREFERENCE = re.compile(r"^(?:优先|最好(?:是|有)?|prefer(?:ably)?\s+|optional\s+)|(?:优先|可选|(?:\s+if possible|\s+preferred|\s+optional))$", re.I)
 REQUIRED = re.compile(r"^(?:必选|必须(?:要|有|包含)?|必买|必須|must (?:have|include) |required )\s*|(?:必选|必买|必須|必须要有|\s+required|\s+is a must)$", re.I)
 REQUEST = re.compile(
-    r"^(?:请(?:帮我)?|帮我|我(?:想要|想|需要|要)|给我|需要|想买|选购|挑选|推荐|买|配上?|搭配|组单|"
+    r"^(?:请(?:帮我)?|帮我|我(?:想要|想|需要|要)|给我|需要|想买|想要|选购|挑选|推荐|买|配上|配(?!件)|搭配|组单|"
     r"まとめ買い|おすすめ|"
     r"please\s+|(?:i need|i want|i'd like|recommend|build|choose|find|include|buy)\s+|"
     r"(?:a |the )?bundle (?:with|of|for)\s+|(?:what is the|show me the)\s+|(?:of|for|with)\s+)", re.I,
 )
 SPLIT = re.compile(r"[,、;。!?；！？]|\.(?=\s|$)|\s+\b(?:and|plus)\b\s+|以及|加上|再加|另加|[和与](?!平)", re.I)
-FOLLOW_UP = re.compile(r"^(?:总?预算|还是|换成|改成|另外|再加|(?:total )?budget\b|instead\b|also\b|add\b)", re.I)
+FOLLOW_UP = re.compile(r"^(?:还是|换成|改成|另外|再加|instead\b|also\b|add\b)", re.I)
+TRIP_CONTEXT = re.compile(r"去\s*(?:" + "|".join(MARKETS.values()) + r")\s*(?:出差|旅行|旅游)(?:\s*\d+\s*天)?", re.I)
 QUANTITY = re.compile(r"^(?:(\d+|[一二两三四五六七八九])\s*(?:件|个|副|条|双|套|つ|点)|(\d+|one|two|three|four|a|an)\s+)", re.I)
 COUNTS = dict(zip("一二两三四五六七八九", (1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
 COUNTS.update(one=1, two=2, three=3, four=4, a=1, an=1)
@@ -82,19 +83,34 @@ def subject_matches(subject, product):
             or subject in product["category"].split(" / "))
 
 
-def is_bundle(text, catalog=None):
-    if BUNDLE.search(text) or SHIPPING_PRICE.search(text):
-        return True
-    if catalog and not re.search(r"不要|不想买|不考虑", text):
-        subjects = [REQUEST.sub("", piece.strip()).strip() for piece in SPLIT.split(text)]
-        return sum(bool(subject) and any(subject_matches(subject, product) for product in catalog) for subject in set(subjects)) >= 2
-    return False
+def strip_request(text):
+    while (rest := REQUEST.sub("", text, count=1).strip()) != text:
+        text = rest
+    return text
+
+
+def listed_subjects(text, catalog):
+    if re.search(r"不要|不想买|不考虑", text):
+        return []
+    subjects = dict.fromkeys(strip_request(piece.strip(" :。.")) for piece in SPLIT.split(text))
+    return [subject for subject in subjects if subject and any(subject_matches(subject, product) for product in catalog)]
+
+
+def has_budget(text):
+    return bool(MONEY_CLAUSE.search(text) or any(
+        (amount := MONEY.fullmatch(clause.strip())) and (amount["prefix"] or amount["suffix"])
+        for clause in SPLIT.split(text)
+    ))
+
+
+def shipping_destinations(text):
+    return {code for match in DESTINATION.finditer(text) for code, names in MARKETS.items()
+            if re.fullmatch(names, match[1] or match[2], re.I)}
 
 
 def parse_policy(text, region, currencies, minor_units, catalog):
     text = normalize("NFKC", text).casefold().strip()
-    destinations = {code for match in DESTINATION.finditer(text) for code, names in MARKETS.items()
-                    if re.fullmatch(names, match[1] or match[2], re.I)}
+    destinations = shipping_destinations(text)
     if len(destinations) > 1:
         return None, "destination"
     if destinations:
@@ -106,7 +122,7 @@ def parse_policy(text, region, currencies, minor_units, catalog):
     text = re.sub(r"\b(?:all[- ]in|including|included)\b|全包|到手价|込み", " ", text, flags=re.I)
     for clause in SPLIT.split(text):
         clause = clause.strip(" :。.")
-        if not clause:
+        if not clause or TRIP_CONTEXT.fullmatch(clause):
             continue
         money = MONEY.fullmatch(clause)
         if money and (money["prefix"] or money["suffix"] or MONEY_CLAUSE.search(clause)):
@@ -120,14 +136,12 @@ def parse_policy(text, region, currencies, minor_units, catalog):
             continue
         if MONEY_CLAUSE.search(clause):
             return None, "budget"
-        clause = re.sub(r"^(?:组合|套装|セット|bundle)\s*:?$", "", clause).strip()
-        while (rest := REQUEST.sub("", clause, count=1)).strip() != clause:
-            clause = rest.strip()
+        clause = strip_request(re.sub(r"^(?:组合|套装|セット|bundle)\s*:?$", "", clause))
         if not clause:
             continue
         preferred = bool(PREFERENCE.search(clause))
         required = bool(REQUIRED.search(clause))
-        subject = REQUIRED.sub("", PREFERENCE.sub("", clause)).strip()
+        subject = strip_request(REQUIRED.sub("", PREFERENCE.sub("", clause)).strip())
         quantity = QUANTITY.match(subject)
         units = 1
         if quantity:
@@ -273,9 +287,11 @@ async def recommend(policy, currency, catalog, calculate):
                 usage[key] = usage[key] + counts[key] if usage[key] is not None and counts[key] is not None else None
             usage["source"] = "provider" if all(usage[key] is not None for key in integrations.TOKEN_FIELDS) else "unreported"
             calls = assistant.get("tool_calls")
+            content = assistant.get("content")
+            assistant_text = {"role": "assistant", "content": content if isinstance(content, str) else ""}
             if not calls:
                 trace.append("verification: quote_required")
-                messages.append({"role": "user", "content": '{"errors":["quote_required"]}'})
+                messages.extend([assistant_text, {"role": "user", "content": '{"errors":["quote_required"]}'}])
                 continue
             # This endpoint is configured for one function call per round.
             if not isinstance(calls, list) or len(calls) != 1:
@@ -287,7 +303,7 @@ async def recommend(policy, currency, catalog, calculate):
             name = function.get("name")
             if not isinstance(name, str) or not isinstance(function.get("arguments"), str):
                 return "unavailable", None, usage, trace
-            messages.append({"role": "assistant", "content": assistant.get("content") or "",
+            messages.append({**assistant_text,
                              "tool_calls": [{"type": "function", "id": call["id"], "function": function}]})
             result = {"errors": ["invalid_tool_arguments" if name in TOOL_ARGS else "tool_not_allowed"]}
             answer = None

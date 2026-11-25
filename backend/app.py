@@ -10,6 +10,7 @@ import secrets
 import re
 import sqlite3
 import uuid
+from unicodedata import normalize
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -63,6 +64,7 @@ REGIONS = {
 }
 RATES = {"CNY": 1, "USD": 0.14, "JPY": 21.8}
 CURRENCY_MINOR_UNITS = {"CNY": 100, "USD": 100, "JPY": 1}
+FREE_SHIPPING_MINIMUM = {"CN": 50000, "US": 12000, "JP": 18000}
 
 class CartIn(BaseModel):
     items: list[CartItemIn] = Field(max_length=100)
@@ -621,7 +623,7 @@ def to_cny_minor(amount: int, currency: str) -> int:
     return round(amount / CURRENCY_MINOR_UNITS[currency] / RATES[currency] * 100)
 
 
-def calculate(items: list[CartItemIn], region: str, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+def calculate(items: list[CartItemIn], region: str, conn: sqlite3.Connection | None = None, *, lang: str | None = None) -> dict[str, Any]:
     if region not in REGIONS: raise HTTPException(400, "不支持的目的地")
     if not items: raise HTTPException(422, "购物车不能为空")
     if len({item.product_id for item in items}) != len(items):
@@ -634,8 +636,8 @@ def calculate(items: list[CartItemIn], region: str, conn: sqlite3.Connection | N
             if not row: raise HTTPException(404, f"商品 {item.product_id} 不存在")
             if item.quantity > row["stock"]: raise HTTPException(409, f"{row['title']} 库存不足")
             unit = convert_cny_minor(row["price_cny"], REGIONS[region]["currency"]); line = unit * item.quantity; subtotal += line
-            details.append({"product": product_dict(row, region, REGIONS[region]["lang"]), "quantity": item.quantity, "line_total": line})
-        shipping = 0 if subtotal >= (50000 if region == "CN" else 12000 if region == "US" else 18000) else REGIONS[region]["shipping"]
+            details.append({"product": product_dict(row, region, lang or REGIONS[region]["lang"]), "quantity": item.quantity, "line_total": line})
+        shipping = 0 if subtotal >= FREE_SHIPPING_MINIMUM[region] else REGIONS[region]["shipping"]
         tax = round(subtotal * (0.06 if region == "US" else 0.1 if region == "JP" else 0.03))
         return {"items": details, "region": region_payload(region), "subtotal": subtotal, "shipping": shipping, "tax": tax, "total": subtotal + shipping + tax}
     finally:
@@ -1544,17 +1546,37 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
     shopping_history = [turn for turn in history if not turn["metadata"].get("scope_boundary")]
     recalled = [turn for turn in recalled if not turn["metadata"].get("scope_boundary") and not support_service.explicit_intent(turn["content"])]
     catalog = list_products(region, lang)["data"]
+    text = normalize("NFKC", payload.message).strip()
+    subjects = bundle.listed_subjects(text, catalog)
     previous_bundle = shopping_history[-1]["metadata"].get("bundle_status") if shopping_history else None
-    if bundle.is_bundle(payload.message, catalog) or (previous_bundle and bundle.FOLLOW_UP.search(payload.message.strip())):
+    bundle_request = (bundle.BUNDLE.search(text) or support_service.LANDED_COST.search(text)
+                      or (len(subjects) > 1 and bundle.has_budget(text)))
+    shipping_question = bool(support_service.SHIPPING_FEE.search(text))
+    bundle_followup = previous_bundle and not shipping_question and (
+        bundle.MONEY.fullmatch(text.rstrip(" .!?。！？")) or bundle.FOLLOW_UP.search(text))
+    if bundle_request or bundle_followup:
         return respond_bundle(payload, user_id, conversation_id, shopping_history, catalog, previous_bundle)
     usage = None
     with observability.observation(name="catalog.retrieve", as_type="retriever") as retrieval:
-        products, q, retrieval_source = retrieve_guide_products(payload.message, catalog, shopping_history)
+        products, q, retrieval_source = retrieve_guide_products(text, catalog, shopping_history)
+        if len(subjects) > 1:
+            matches = [product for subject in subjects for product in retrieve_guide_products(subject, catalog, [])[0][:1]]
+            products = list({product["id"]: product for product in matches}.values())
+            q, retrieval_source = " / ".join(subjects), "current_message"
         if retrieval is not None:
             retrieval.update(metadata={"catalog_size": len(catalog), "product_ids": [item["id"] for item in products], "source": retrieval_source})
     clear_intent = bool(q)
     trace=["按当前消息检索商品名称、类目与标签"]
-    if clear_intent:
+    if shipping_question:
+        destinations = bundle.shipping_destinations(text)
+        if len(destinations) > 1:
+            message = {"en": "Which market are you shipping to?", "ja": "配送先の国を一つ指定してください。"}.get(lang, "请确认一个收货目的地。")
+        else:
+            region = next(iter(destinations), region)
+            message = shipping_rule_message(region, lang)
+        trace = ["读取目的地结算运费规则"]
+        products, q, retrieval_source, strategy = [], text, "shipping_rules", "direct"
+    elif clear_intent:
         prices = "、".join(f"{item['title']} {item['symbol']}{item['price'] / (100 if item['currency'] != 'JPY' else 1):.2f}" for item in products[:3])
         message = f"已按“{q}”找到相关商品，当前价格：{prices}。可直接查看下方商品或加入购物车。" if products else f"暂时没有符合“{q}”及当前预算的有库存商品，可以调整需求或预算。"
         if retrieval_source == "conversation_context":
@@ -1595,7 +1617,7 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
         else:
             message = "为了帮你选到合适商品，请告诉我想买的商品类型或使用场景。"
     products = products[:3]
-    if lang in {"en", "ja"}:
+    if lang in {"en", "ja"} and not shipping_question:
         titles = " / ".join(item["title"] for item in products)
         message = (
             f"Recommended for you: {titles}. See current prices and stock below." if lang == "en" else
@@ -1613,6 +1635,19 @@ def respond_agent_chat(payload, channel, user, conversation_id, history, recalle
     return {"data":{"message":message,"intent":{"type":"shopping","query":q,"region":region,"language":lang},"retrieval_source":retrieval_source,"strategy":strategy,"products":products,"trace":trace,"run_id":run_id,"confidence":confidence,"conversation_id":conversation_id,"channel":channel,"memory":{"history_turns":len(history)//2,"recalled_turns":len(recalled)}}}
 
 
+def shipping_rule_message(region, lang):
+    market = REGIONS[region]
+    currency = market["currency"]
+    decimals = 0 if currency == "JPY" else 2
+    unit = CURRENCY_MINOR_UNITS[currency]
+    fee = f"{market['shipping'] / unit:.{decimals}f} {currency}"
+    minimum = f"{FREE_SHIPPING_MINIMUM[region] / unit:.{decimals}f} {currency}"
+    return {
+        "en": f"Standard shipping is {fee}. Shipping is free when the item subtotal reaches {minimum}. Check your cart subtotal to see which applies.",
+        "ja": f"通常送料は {fee} です。商品小計が {minimum} 以上で送料無料になります。カートの商品小計をご確認ください。",
+    }.get(lang, f"标准运费为 {fee}，商品小计满 {minimum} 免运费。请按购物车商品小计确认是否免运费。")
+
+
 def respond_bundle(payload, user_id, conversation_id, history, catalog, previous_bundle):
     lang, region = payload.language, payload.region
     currencies = {code: market["currency"] for code, market in REGIONS.items()}
@@ -1627,16 +1662,15 @@ def respond_bundle(payload, user_id, conversation_id, history, catalog, previous
         region = policy.region
         if region != payload.region:
             catalog = list_products(region, lang)["data"]
-        outcome, answer, usage, steps = asyncio.run(bundle.recommend(policy, currencies[region], catalog, calculate))
+        outcome, answer, usage, steps = asyncio.run(bundle.recommend(
+            policy, currencies[region], catalog, lambda items, market: calculate(items, market, lang=lang)))
         if outcome in {"unavailable", "timeout"}:
             usage["source"] = "unavailable"
         trace = ["requirements: confirmed", *steps, f"bundle: {outcome}"]
         status, issue = ("degraded", outcome) if outcome in {"no_key", "timeout", "unavailable"} else (outcome, None)
         strategy = "local_fallback" if status == "degraded" else "qwen"
         if answer:
-            quote, quoted_products = answer
-            products = [{**product, "title": product["translations"].get(lang, product["title_zh"])}
-                        for product in quoted_products]
+            quote, products = answer
     messages = {
         "verified": ("下列组合符合必选条件，预计到手价已核验。", "This bundle meets the required conditions. The estimated landed total is verified.", "必須条件を満たす組み合わせです。送料・税込みの見積もりを確認しました。"),
         "not_found": ("本次未找到符合全部条件的组合。可调整偏好后重试。", "I couldn't verify a bundle that meets every requirement. Try adjusting your preferences.", "すべての条件を満たす組み合わせを確認できませんでした。希望条件を変えて再試行できます。"),
