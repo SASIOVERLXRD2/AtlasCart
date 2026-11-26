@@ -65,7 +65,14 @@ async def bundle_model(self, url, *, json, **kwargs):
   name, arguments = 'search_products', {'queries':['背包','耳机','出差配件']}
  else:
   required = policy['required'].get('背包', 1)
-  accessory = 5 if required==1 and len(tool_rounds)==1 else 3
+  if policy['budget_minor']==100000 and policy['required']=={'背包':2,'耳机':1}:
+   groups=serializer.loads(tool_rounds[0]['content'])['results']
+   assert 1 not in {p['id'] for group in groups for p in group['products']}
+   if len(tool_rounds)>1:
+    assert serializer.loads(tool_rounds[-1]['content'])['errors']==['search_for_product_first']
+   accessory=5
+  else:
+   accessory = 5 if required==1 and len(tool_rounds)==1 else 3
   name, arguments = 'quote_bundle', {'items':[{'product_id':1,'quantity':required},{'product_id':accessory,'quantity':1}]}
  return httpx.Response(200, request=httpx.Request('POST',url), json={
   'model':'browser-test-model','choices':[{'message':{'role':'assistant','content':None,'tool_calls':[
@@ -885,6 +892,19 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(diving.data.match_status,'no_match');
     assert.equal(await diving.reply.locator('[data-chat-product]').count(),0);
     await drawerSettled();await screenshot('guide-grounding-diving-no-match');
+    const excluded=await guideTurn('不要防水背包，推荐旅行背包');
+    assert.deepEqual(excluded.data.products.map(p=>p.id),[13]);
+    assert.equal(await excluded.reply.locator('[data-chat-product="13"]').getAttribute('href'),'/#product/13');
+    assert.equal(await excluded.reply.locator('[data-chat-product="1"]').count(),0);
+    await drawerSettled();await screenshot('guide-excluded-waterproof');
+    const original=await guideTurn('轻量防水旅行背包');
+    assert.deepEqual(original.data.products.map(p=>p.id),[1]);
+    const excludedQuote=await guideTurn('不要刚才那款，两件背包，一件耳机，1000 元');
+    assert.equal(excludedQuote.data.conversation_id,original.data.conversation_id);
+    assert.equal(excludedQuote.data.bundle_status,'not_found');
+    assert.equal(excludedQuote.data.bundle_quote,null);
+    assert.equal(await excludedQuote.reply.locator('[data-chat-product],.chat-quote').count(),0);
+    await drawerSettled();await screenshot('guide-excluded-bundle-no-quote');
     await page.click('#close-guide');
     const merchant=(await (await fetch(api+'/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({email:'merchant@example.com',password:'merchant1234'})})).json()).data;

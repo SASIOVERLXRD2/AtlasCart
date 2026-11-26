@@ -1509,11 +1509,13 @@ def shopping_context(history):
         if answer["role"] != "assistant" or question["role"] != "user":
             continue
         metadata = answer["metadata"]
+        if metadata.get("guide_transient"):
+            continue
         if metadata.get("bundle_status"):
             return [], metadata
         source = metadata.get("retrieval_source")
         if (metadata.get("scope_boundary") or metadata.get("business_intent", "shopping") != "shopping"
-                or source == "shipping_rules" or source == "clarification" and metadata.get("guide_transient")
+                or source == "shipping_rules"
                 or not source and (support_service.SHIPPING_FEE.search(question["content"])
                                    or guide.is_non_business(guide.strip_politeness(question["content"])))):
             continue
@@ -1581,18 +1583,18 @@ def respond_agent_chat(payload, channel, user, conversation_id, history):
     bundle_followup = active_bundle and not shipping_question and (budget_revision or bundle.FOLLOW_UP.search(query))
     # A required product attribute is not by itself a multi-item request.
     route_query = guide.HARD_WORD.sub("", query) if guide.property_checks(query) else query
+    exclusions = guide.turn_exclusions(text, catalog, previous)
     if bundle.is_request(route_query, subjects if condition is None else {}) or (bundle_followup and condition is None):
-        return respond_bundle(payload, user_id, conversation_id, history, catalog, active_bundle, budget_revision,
-                              query, guide.exclusion_terms(text, catalog))
+        return respond_bundle(payload, user_id, conversation_id, history, catalog, active_bundle, budget_revision, query, exclusions)
     if shipping_question:
         return respond_shipping_rules(payload, user_id, conversation_id, history, state, query)
     if condition is not None:
-        return respond_catalog_list(payload, user_id, conversation_id, history, state, condition, listing_query, query, text, catalog)
+        return respond_catalog_list(payload, user_id, conversation_id, history, state, condition, listing_query, query, exclusions, catalog)
 
-    return respond_shopping_guide(payload, user_id, conversation_id, history, state, text, query, catalog, previous, subjects)
+    return respond_shopping_guide(payload, user_id, conversation_id, history, state, query, catalog, previous, subjects, exclusions)
 
 
-def respond_shopping_guide(payload, user_id, conversation_id, history, state, text, query, catalog, previous, subjects):
+def respond_shopping_guide(payload, user_id, conversation_id, history, state, query, catalog, previous, subjects, exclusions):
     region, lang = payload.region, payload.language
     currency = REGIONS[region]["currency"]
     open_budget = guide.open_budget_terms(query)
@@ -1603,7 +1605,7 @@ def respond_shopping_guide(payload, user_id, conversation_id, history, state, te
     usage = model_issue = None
     trace = ["按当前消息检索商品、类目和明确条件"]
     with observability.observation(name="catalog.retrieve", as_type="retriever") as retrieval:
-        match = guide.retrieve(text, query, catalog, previous, currency, budget_minor, followup,
+        match = guide.retrieve(query, catalog, previous, currency, budget_minor, followup, exclusions,
                                open_budget=bool(open_budget), subjects=subjects)
         issue = issue or match.issue
         products = [] if issue else match.products
@@ -1637,7 +1639,7 @@ def respond_shopping_guide(payload, user_id, conversation_id, history, state, te
     budget = match.budget
     metadata = {**state, "guide_topic": match.topic, "guide_checks": match.checks, "guide_exclusions": match.exclusions,
                 "guide_limit": {"currency": budget[0], "minor": budget[1]} if budget else None}
-    if retrieval_source == "clarification" and followup and match.source != "conversation_context" and not match.topic:
+    if exclusions is None or retrieval_source == "clarification" and followup and match.source != "conversation_context" and not match.topic:
         metadata["guide_transient"] = True
     if budget:
         metadata["guide_budget"] = str(Decimal(budget[1]) / CURRENCY_MINOR_UNITS[budget[0]])
@@ -1697,7 +1699,7 @@ def respond_shipping_rules(payload, user_id, conversation_id, history, state, qu
              "memory": {"history_turns": len(history)//2, "recalled_turns": 0}}, state)
 
 
-def respond_catalog_list(payload, user_id, conversation_id, history, state, condition, listing_query, query, text, catalog):
+def respond_catalog_list(payload, user_id, conversation_id, history, state, condition, listing_query, query, exclusions, catalog):
     region, lang = payload.region, payload.language
     destinations = support_service.shipping_destinations(query)
     issue = "destination" if len(destinations) > 1 else None
@@ -1711,18 +1713,20 @@ def respond_catalog_list(payload, user_id, conversation_id, history, state, cond
         budget_minor, issue = guide.budget_in_market(guide.budget_terms(limit), limit, currency)
     if not issue and guide.unsupported_requirement(condition):
         issue = "attribute"
+    if not issue and exclusions is None:
+        issue = "reference"
     if issue:
         if issue == "destination":
             message = {"en": "Which market are you shipping to?",
                        "ja": "配送先の国を一つ指定してください。"}.get(lang, "请确认一个收货目的地。")
-        elif issue == "attribute":
-            message = guide_message([], lang, "attribute")
+        elif issue in {"attribute", "reference"}:
+            message = guide_message([], lang, issue)
         else:
             message = open_budget_message([], lang, issue)
         products, total, status = [], None, "need_clarification"
     else:
         with observability.observation(name="catalog.retrieve", as_type="retriever") as retrieval:
-            matches = guide.exclude_products(guide.list_matches(condition, catalog), guide.exclusion_terms(text, catalog))
+            matches = guide.exclude_products(guide.list_matches(condition, catalog), exclusions)
             eligible = sorted((p for p in matches if p["stock"] > 0 and (budget_minor is None or p["price"] <= budget_minor)),
                               key=lambda p: (p["price"], p["id"]))
             products, total = eligible[:20], len(eligible)
@@ -1739,7 +1743,8 @@ def respond_catalog_list(payload, user_id, conversation_id, history, state, cond
              "match_status": status, "match_count": total, "products": products, "trace": trace, "run_id": run_id,
              "confidence": confidence, "conversation_id": conversation_id, "channel": "shopping",
              "memory": {"history_turns": len(history)//2, "recalled_turns": 0}},
-            {**state, "guide_budget": str(Decimal(budget_minor) / CURRENCY_MINOR_UNITS[currency]) if budget_minor is not None else None,
+            {**state, **({"guide_transient": True} if exclusions is None else {}),
+             "guide_budget": str(Decimal(budget_minor) / CURRENCY_MINOR_UNITS[currency]) if budget_minor is not None else None,
              "guide_display": {"mode": "catalog_list", "region": region, "count": total, "budget_minor": budget_minor}})
 
 
@@ -1760,6 +1765,8 @@ def guide_message(products, lang, status):
     elif status == "attribute":
         messages = ("请说明需要的具体属性或规格。", "Please specify the exact feature or rating you need.",
                     "必要な機能や規格を具体的に教えてください。")
+    elif status == "reference":
+        messages = ("请指出要排除的具体商品。", "Which product should I exclude?", "除外する商品を指定してください。")
     else:
         messages = ("你想买哪类商品，或者打算用在什么场景？",
                     "What type of product are you looking for, or how will you use it?",
@@ -1826,7 +1833,7 @@ def respond_bundle(payload, user_id, conversation_id, history, catalog, active_b
         policy, issue = None, "requirements"
     else:
         policy, issue = bundle.parse_policy(query, region, currencies, CURRENCY_MINOR_UNITS, catalog)
-        if active_bundle and policy and policy.budget is None and len(policy.required) == 1:
+        if not issue and (exclusions is None or active_bundle and policy.budget is None and len(policy.required) == 1):
             issue = "requirements"
     quote, products, usage = None, [], None
     if issue:
@@ -1856,6 +1863,8 @@ def respond_bundle(payload, user_id, conversation_id, history, catalog, active_b
         "requirements": ("请重述整组需求，用逗号分开收货地、商品名称、数量和预算，并标明哪些必选、哪些只是优先。", "Restate the full request with the shipping destination, item names, quantities and budget. Mark required items and preferences.", "配送先、商品名、数量、予算を指定し、必須商品と希望商品を分けてください。"),
     }
     message = messages[issue if status == "clarification" else status][{"en": 1, "ja": 2}.get(lang, 0)]
+    if exclusions is None:
+        message = guide_message([], lang, "reference") + " " + message
     confidence = 0.92 if quote else 0.65
     run_id = log_agent_run("shopping_guide", payload.message, message, trace, confidence, user_id, conversation_id,
                            usage=usage, strategy=strategy)
@@ -1864,7 +1873,8 @@ def respond_bundle(payload, user_id, conversation_id, history, catalog, active_b
              "bundle_quote": quote, "products": products, "trace": trace, "run_id": run_id,
              "confidence": confidence, "conversation_id": conversation_id, "channel": "shopping",
              "memory": {"history_turns": len(history)//2, "recalled_turns": 0}},
-            {"business_intent": "shopping", "order_id": None, "bundle_quote": quote, "bundle_status": status, "bundle_region": region})
+            {"business_intent": "shopping", "order_id": None, "bundle_quote": quote, "bundle_status": status, "bundle_region": region,
+             **({"guide_transient": True} if exclusions is None else {})})
 
 
 @app.post("/api/v1/store/agent/support")

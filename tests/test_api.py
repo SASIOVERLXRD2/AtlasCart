@@ -463,6 +463,29 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()['data']
 
+    def test_guide_exclusion_distinguishes_advertised_and_negated_waterproof(self):
+        with app_module.db() as conn:
+            conn.execute("UPDATE products SET description='适合通勤，不防水。' WHERE id=13")
+        conn.close()
+        result = self.bundle_chat('不要防水背包，推荐旅行背包')
+        self.assertEqual([p['url'] for p in result['products']], ['/#product/13'])
+        self.assertNotIn('轻量防水旅行背包', result['message'])
+        for text in ('想买防水背包', '想买可以潜水的背包'):
+            result = self.bundle_chat(text)
+            self.assertEqual((result['match_status'], result['products']), ('no_match', []))
+
+    def test_bundle_exclusion_does_not_infer_product_from_legacy_cards(self):
+        first = self.bundle_chat('轻量防水旅行背包')
+        self.assertEqual([p['id'] for p in first['products']], [1])
+        with app_module.db() as conn:
+            conn.execute("""UPDATE conversation_messages SET metadata='{"products":[1]}'
+                WHERE conversation_id=? AND role='assistant'""", (first['conversation_id'],))
+        conn.close()
+        with patch.object(httpx.AsyncClient, 'post', side_effect=AssertionError('Unresolved exclusion must not call model')):
+            result = self.bundle_chat('不要刚才那款，两件背包，一件耳机，1000 元', conversation_id=first['conversation_id'])
+        self.assertEqual((result['bundle_status'], result['bundle_issue'], result['products']), ('clarification', 'requirements', []))
+        self.assertIn('要排除的具体商品', result['message'])
+
     def bundle_model(self, replies, requests):
         async def complete(url, *, json, headers, timeout):
             requests.append({**json, 'messages': list(json['messages'])})

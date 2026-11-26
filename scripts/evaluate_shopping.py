@@ -25,6 +25,8 @@ def case(name, question, *, market="CN", history=(), cross=None, group="shopping
 
 GIFT = "想给经常出门的朋友买份实用礼物"
 PLANTS = "阳台植物口渴了怎么办"
+BUNDLE_EXCLUSION = "不要刚才那款，两件背包，一件耳机，1000 元"
+WATERPROOF_BACKPACK = "轻量防水旅行背包"
 MAX_TIMEOUT = 12
 LANGUAGE = {"CN": "zh", "US": "en", "JP": "ja"}
 SOCIAL = {
@@ -76,6 +78,14 @@ CASES = [
          calls=1, excluded=[6], budget=30000),
     case("negative-reference", "不要刚才那款，我的预算就三百块可以买什么", history=("耐热玻璃杯",),
          group="claim", cards=True, reply=[3], calls=1, excluded=[6], budget=30000),
+    case("negative-waterproof-title", "不要防水背包，推荐旅行背包", group="claim",
+         cards=True, calls=0, excluded=[1], allowed=[13]),
+    case("positive-waterproof-title", "想买防水背包", group="claim",
+         cards=False, calls=0, status="no_match"),
+    case("negative-waterproof-budget", "不要防水背包，我的预算就三百块可以买什么", group="claim",
+         cards=True, calls=1, excluded=[1], reply=[13], require_candidates=[13], budget=30000),
+    case("negative-waterproof-invalid-id", "不要防水背包，我的预算就三百块可以买什么", group="invalid",
+         cards=False, calls=1, excluded=[1], reply=[1, 13], require_candidates=[13], model_issue="invalid_response"),
     case("negative-only", "No headphones, please.", market="US", group="claim", cards=False, calls=0, excluded=[5]),
     case("cn-diving", "想买能下潜潜水的防水背包", group="claim", cards=False, calls=0, status="no_match"),
     case("en-diving", "I need a waterproof backpack for scuba diving", market="US", group="claim",
@@ -96,6 +106,18 @@ CASES = [
          cards=False, calls=0, source="bundle", bundle="clarification"),
     case("bundle-switch", "不要耳机，改买园艺浇水壶", history=("两件背包，一件耳机，1 元", "你好"), group="bundle",
          cards=True, calls=0, allowed=[54]),
+    case("bundle-excluded-id", BUNDLE_EXCLUSION, history=(WATERPROOF_BACKPACK,), group="claim", cards=False,
+         source="bundle", bundle="not_found", calls=6, excluded=[1], require_candidates=[5],
+         forbidden=[WATERPROOF_BACKPACK], quote_rejected=True),
+    case("bundle-excluded-requote", BUNDLE_EXCLUSION, history=(WATERPROOF_BACKPACK, "你好"), group="bundle", cards=True,
+         source="bundle", bundle="verified", calls=3, excluded=[1], require_candidates=[13, 5],
+         forbidden=[WATERPROOF_BACKPACK], quote_rejected=True, quote_backpack=13, allowed=[13, 5]),
+    case("bundle-exclusion-other-conversation", BUNDLE_EXCLUSION, cross=WATERPROOF_BACKPACK, group="bundle",
+         cards=False, source="bundle", bundle="clarification", bundle_issue="requirements", calls=0),
+    case("bundle-exclusion-ambiguous", BUNDLE_EXCLUSION, history=("背包",), group="bundle",
+         cards=False, source="bundle", bundle="clarification", bundle_issue="requirements", calls=0),
+    case("bundle-exclusion-no-key", BUNDLE_EXCLUSION, history=(WATERPROOF_BACKPACK,), group="compatibility",
+         cards=False, source="bundle", bundle="degraded", bundle_issue="no_key", calls=0, no_key=True),
     case("actual-no-match", PLANTS, group="boundary", cards=False, calls=1, reply=[], status="no_match"),
     *[case(name, PLANTS, group="invalid", cards=False, calls=1, content=content, model_issue="invalid_response")
       for name, content in (
@@ -160,9 +182,10 @@ def provider(events, control, remote):
             else:
                 status = 200
                 if "tools" in body:
-                    used = any(m["role"] == "tool" for m in body["messages"])
-                    name = "quote_bundle" if used else "search_products"
-                    args = {"items": [{"product_id": 1, "quantity": 2}, {"product_id": 5, "quantity": 1}]} if used else {
+                    rounds = sum(m["role"] == "tool" for m in body["messages"])
+                    name = "quote_bundle" if rounds else "search_products"
+                    backpack = control.get("quote_backpack", 1) if rounds >= 2 else 1
+                    args = {"items": [{"product_id": backpack, "quantity": 2}, {"product_id": 5, "quantity": 1}]} if rounds else {
                         "queries": ["背包", "耳机"]}
                     answer = {"content": None, "tool_calls": [{"id": f"call-{len(body['messages'])}", "type": "function",
                               "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}
@@ -237,6 +260,12 @@ def run_case(client, api, integrations, sample, events, control):
         integrations.QWEN_API_KEY = ""
     if expectation.get("timeout"):
         integrations.LLM_TIMEOUT = 0.06
+    if backpack := expectation.get("quote_backpack"):
+        # The ordinary catalog also knows 双肩包, but the unchanged bundle policy matches 背包 literally.
+        with api.db() as conn:
+            previous_title = conn.execute("SELECT title FROM products WHERE id=?", (backpack,)).fetchone()["title"]
+            conn.execute("UPDATE products SET title='合成通勤双肩背包' WHERE id=?", (backpack,))
+        conn.close()
     try:
         data = ask(question, market, session)
     finally:
@@ -249,31 +278,45 @@ def run_case(client, api, integrations, sample, events, control):
     ids = [p["id"] for p in data["products"]]
     pools = [json.loads(call["body"]["messages"][-1]["content"].split("目录（price为币种最小单位）：", 1)[1]) for call in requests
              if "tools" not in call["body"] and "目录（price为币种最小单位）：" in call["body"]["messages"][-1]["content"]]
-    candidate_ids = [p["id"] for pool in pools for p in pool]
+    tools = [json.loads(message["content"]) for call in requests if "tools" in call["body"]
+             for message in call["body"]["messages"] if message["role"] == "tool"]
+    candidate_ids = {p["id"] for pool in pools for p in pool}
+    candidate_ids.update(p["id"] for tool in tools for row in tool.get("results", []) for p in row["products"])
     checks = {
         "cards": bool(ids) == expectation["cards"],
         "expected_ids": not set(ids) - set(expectation.get("allowed", ids)),
         "excluded_cards": not set(ids) & set(expectation.get("excluded", ())),
-        "excluded_candidates": not set(candidate_ids) & set(expectation.get("excluded", ())),
-        "available_candidates": not set(candidate_ids) & {55, 56},
-        "body_history": all(len(call["body"]["messages"]) == 2 and not any(
+        "excluded_candidates": not candidate_ids & set(expectation.get("excluded", ())),
+        "available_candidates": not candidate_ids & {55, 56},
+        "body_history": all(("tools" in call["body"] or len(call["body"]["messages"]) == 2) and not any(
             marker in json.dumps(call["body"], ensure_ascii=False) for marker in expectation.get("forbidden", ()))
-            for call in requests if "tools" not in call["body"]),
+            for call in requests),
         "budget": all(p["currency"] == api.REGIONS[market]["currency"] and p["price"] <= expectation["budget"]
                       for p in data["products"]) if "budget" in expectation else True,
         "calls": len(requests) == expectation.get("calls", len(requests)),
-        "pool": set(candidate_ids) == set(expectation["pool"]) if "pool" in expectation else True,
+        "pool": candidate_ids == set(expectation["pool"]) if "pool" in expectation else True,
         "protocol": all(call["body"].get("temperature") == 0 and call["body"].get("enable_thinking") is False
                         and call["body"].get("response_format") == {"type": "json_object"}
                         for call in requests[:1] if "tools" not in call["body"]),
-        "links": all(p["url"] == f"/#product/{p['id']}" and p["title"] in data["message"] and
+        "links": all(p["url"] == f"/#product/{p['id']}" and (p["title"] in data["message"] or data.get("bundle_quote")) and
                      p == client.get(f"/api/v1/store/products/{p['id']}", params={
                          "region": market, "lang": LANGUAGE[market]}).json()["data"] for p in data["products"]),
     }
     for expected, actual in (("status", "match_status"), ("model_issue", "model_issue"), ("source", "retrieval_source"),
-                             ("bundle", "bundle_status")):
+                             ("bundle", "bundle_status"), ("bundle_issue", "bundle_issue")):
         if expected in expectation:
             checks[expected] = data.get(actual) == expectation[expected]
+    if "require_candidates" in expectation:
+        checks["required_candidates"] = candidate_ids >= set(expectation["require_candidates"])
+    if expectation.get("quote_rejected"):
+        checks["quote_rejected"] = any(tool.get("errors") == ["search_for_product_first"] for tool in tools)
+        if backpack := expectation.get("quote_backpack"):
+            items = [{"product_id": backpack, "quantity": 2}, {"product_id": 5, "quantity": 1}]
+            preview = client.post("/api/v1/store/cart/preview", json={"region": market, "items": items}).json()["data"]
+            quote = data.get("bundle_quote") or {}
+            checks["verified_alternative"] = ([
+                {key: item[key] for key in ("product_id", "quantity")} for item in quote.get("items", [])
+            ] == items and all(quote[key] == preview[key] for key in ("subtotal", "shipping", "tax", "total")))
     if expectation.get("unsupported"):
         checks["fallback_contract"] = (len(requests) == 2 and requests[0]["http_status"] == 400 and
             requests[1]["body"] == {k: v for k, v in requests[0]["body"].items() if k not in {"enable_thinking", "response_format"}})
@@ -281,10 +324,14 @@ def run_case(client, api, integrations, sample, events, control):
         checks["marked_non_business"] = data["intent"]["type"] == "non_business"
         history = client.get(f"/api/v1/store/agent/conversations/{data['conversation_id']}").json()["data"]["messages"]
         checks["persisted_non_business"] = all(m["metadata"]["business_intent"] == "non_business" for m in history[-2:])
+    if backpack := expectation.get("quote_backpack"):
+        with api.db() as conn:
+            conn.execute("UPDATE products SET title=? WHERE id=?", (previous_title, backpack))
+        conn.close()
     return {**sample, "checks": checks, "request_count": len(requests), "requests": requests,
             "setup_requests": events[setup_start:start],
             "result": {key: data.get(key) for key in ("intent", "retrieval_source", "match_status", "model_issue",
-                       "bundle_status", "strategy", "message", "memory")},
+                       "bundle_status", "bundle_issue", "bundle_quote", "strategy", "message", "memory")},
             "products": [{key: p[key] for key in ("id", "title", "price", "currency", "url")} for p in data["products"]]}
 
 
@@ -358,7 +405,7 @@ def main():
         integrations.LLM_TIMEOUT = MAX_TIMEOUT
         events, control = [], {}
         suite = [row for row in CASES if not args.live or row["group"] not in {"invalid", "compatibility"}
-                 and row["name"] != "actual-no-match"]
+                 and row["name"] != "actual-no-match" and not row["expect"].get("quote_rejected")]
         with provider(events, control, remote) as endpoint, TestClient(api.app) as client:
             integrations.QWEN_BASE_URL = endpoint
             configure_fixture(api)

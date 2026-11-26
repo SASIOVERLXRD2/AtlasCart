@@ -113,10 +113,10 @@ DIVING_EVIDENCE = re.compile(
 WATERPROOF_EVIDENCE = re.compile(r"防水|完全防水|\b(?:waterproof|ipx[7-9]|ip[56][7-9])\b", re.I)
 LIMITED_WATER = re.compile(r"防[泼潑]水|撥水|\b(?:water|splash)[- ]resistant\b", re.I)
 NEGATED_FEATURE = re.compile(
-    r"(?:仅|只|不是|并非|不可|不能|不宜|不适合|不支持|不具备|不提供|没有|非)\s*(?:用于|在|做)?\s*$|"
+    r"(?:仅|只|不是|并非|不可|不能|不宜|不适合|不支持|不具备|不提供|没有|非|不|无)\s*(?:用于|在|做)?\s*$|"
     r"\b(?:no|not|never|without|only)(?:\s+[\w-]+){0,3}\s*$", re.I,
 )
-ABSENT_SUFFIX = re.compile(r"^\s*(?:不可|非対応|なし|に対応していません|not supported|not available)", re.I)
+ABSENT_SUFFIX = re.compile(r"^\s*(?:不可|非対応|なし|ではない|ではありません|に対応していません|not supported|not available)", re.I)
 HARD_WORD = re.compile(
     r"必须(?:要|有|是|能|支持)?|一定要|要求(?:是|有)?|只要|仅限|必須|でなければ|"
     r"\b(?:must (?:be|have|support|last|withstand|fit)|at least|only if|no less than)\b", re.I,
@@ -313,26 +313,30 @@ def evidence(pattern, fields, *, negated=False):
     return False
 
 
-def meets_checks(product: dict, checks: dict[str, str]) -> bool:
+def meets_checks(product: dict, checks: dict[str, str], *, for_exclusion: bool = False) -> bool:
     titles = [product["title_zh"], *product["translations"].values()]
     descriptions = [product["description_zh"], *product["description_translations"].values()]
-    fields = titles + descriptions
+    fields = titles + descriptions + (product["tags"] if for_exclusion else [])
     for key, value in checks.items():
         kind, _, arg = key.partition(":")
         if kind == "diving":
-            if not evidence(DIVING_EVIDENCE, fields) or any(
+            if not evidence(DIVING_EVIDENCE, fields) or not for_exclusion and any(
                 DIVING.search(clause) and (LIMITED_WATER.search(clause) or
                                           re.search(r"不可|不能|不适合|不支持|非対応|\b(?:not|never|only)\b", clause, re.I))
                 for field in descriptions for clause in re.split(r"[,，。.;；]", field)
             ):
                 return False
         elif kind == "full_water":
-            if not evidence(FULL_WATER, fields) and (not evidence(WATERPROOF_EVIDENCE, descriptions)
-                                                       or evidence(LIMITED_WATER, descriptions)):
+            if not evidence(FULL_WATER, fields) and (for_exclusion or not evidence(WATERPROOF_EVIDENCE, descriptions)
+                                                   or evidence(LIMITED_WATER, descriptions)):
                 return False
         elif key == "feature:3":
-            if (evidence(WATERPROOF_EVIDENCE, descriptions, negated=True)
-                    or not evidence(WATERPROOF_EVIDENCE, descriptions if evidence(LIMITED_WATER, descriptions) else fields)):
+            if for_exclusion:
+                # A public claim is sufficient to exclude a product, not to verify the claim.
+                if not evidence(WATERPROOF_EVIDENCE, fields):
+                    return False
+            elif (evidence(WATERPROOF_EVIDENCE, descriptions, negated=True)
+                  or not evidence(WATERPROOF_EVIDENCE, descriptions if evidence(LIMITED_WATER, descriptions) else fields)):
                 return False
         elif kind in {"min", "exact"}:
             values = [Decimal(match["amount"]) for field in fields
@@ -343,7 +347,7 @@ def meets_checks(product: dict, checks: dict[str, str]) -> bool:
         else:
             pattern = (EXACT_FEATURES[int(arg)] if kind == "feature" else MATERIAL_GROUPS[int(arg)]
                        if kind == "material" else re.compile(rf"\b{re.escape(value)}\b", re.I))
-            if not evidence(pattern, fields) or evidence(pattern, descriptions, negated=True):
+            if not evidence(pattern, fields) or not for_exclusion and evidence(pattern, descriptions, negated=True):
                 return False
     return True
 
@@ -451,6 +455,16 @@ def exclusion_terms(text: str, catalog: list[dict]) -> list[str | int]:
     return terms
 
 
+def turn_exclusions(text: str, catalog: list[dict], previous: list[dict]) -> list[str | int] | None:
+    terms = exclusion_terms(text, catalog)
+    if not any(REFERENCE.search(match["before"] or match["after"]) for match in NEGATIVE.finditer(text)):
+        return terms
+    metadata = previous[1]["metadata"] if previous else {}
+    ids = metadata.get("products", [])
+    mode = metadata.get("guide_display", {}).get("mode")
+    return [*terms, ids[0]] if mode in {"recommendation", "open_budget"} and len(ids) == 1 else None
+
+
 def exclude_products(products: list[dict], terms: list[str | int]) -> list[dict]:
     for term in terms:
         if isinstance(term, int):
@@ -458,7 +472,7 @@ def exclude_products(products: list[dict], terms: list[str | int]) -> list[dict]
             continue
         matches, _, _ = topic_candidates(term, products)
         if checks := property_checks(term):
-            matches = [p for p in matches if meets_checks(p, checks)]
+            matches = [p for p in matches if meets_checks(p, checks, for_exclusion=True)]
         excluded = {p["id"] for p in matches}
         products = [p for p in products if p["id"] not in excluded]
     return products
@@ -496,10 +510,12 @@ class Retrieval:
     issue: str | None = None
 
 
-def retrieve(text: str, query: str, catalog: list[dict], previous: list[dict], currency: str, budget_minor: int | None,
-             followup: str | None, *, open_budget: bool = False, subjects=()) -> Retrieval:
+def retrieve(query: str, catalog: list[dict], previous: list[dict], currency: str, budget_minor: int | None,
+             followup: str | None, exclusions: list[str | int] | None, *, open_budget: bool = False, subjects=()) -> Retrieval:
     checks = property_checks(query)
-    exclusions = exclusion_terms(text, catalog)
+    budget = (currency, budget_minor) if budget_minor is not None else None
+    if exclusions is None:
+        return Retrieval([], "", checks, [], budget, "clarification", issue="reference")
     candidates, topic, semantic = (catalog, "", True) if open_budget else topic_candidates(query, catalog)
     if len(subjects) > 1 and not UNAVAILABLE_TYPE.search(query):
         candidates = [p for subject in subjects for p in topic_candidates(subject, catalog)[0][:1]]
@@ -510,11 +526,8 @@ def retrieve(text: str, query: str, catalog: list[dict], previous: list[dict], c
         rest = query.casefold().replace(topic, "", 1).strip(PUNCTUATION)
         if topic in query.casefold() and (not rest or PRICE_QUESTION.fullmatch(rest)):
             checks = {}
-    budget = (currency, budget_minor) if budget_minor is not None else None
     source = "open_budget" if open_budget else "current_message"
     comparison_limit = None
-    if previous and any(REFERENCE.search(m["before"] or m["after"]) for m in NEGATIVE.finditer(text)):
-        exclusions.extend(previous[1]["metadata"].get("products", []))
     if followup and not topic and not open_budget and previous:
         question, answer = previous
         metadata = answer["metadata"]
@@ -546,8 +559,13 @@ def retrieve(text: str, query: str, catalog: list[dict], previous: list[dict], c
         return Retrieval([], topic, checks, exclusions, budget, "clarification", issue="attribute")
     if followup and not topic and source != "conversation_context" and not open_budget:
         return Retrieval([], "", checks, exclusions, budget, "clarification")
-    candidates = exclude_products(candidates, exclusions)
-    products = [p for p in candidates if p["stock"] > 0 and p["currency"] == currency and meets_checks(p, checks)
+    eligible = exclude_products(candidates, exclusions)
+    # If an exclusion removes the travel model, a regular backpack is still an alternative.
+    if (candidates and not eligible and topic == "旅行背包" and source == "current_message"
+            and any(isinstance(term, int) or property_checks(term) for term in exclusions)):
+        eligible = exclude_products(topic_candidates("背包", catalog)[0], exclusions)
+        topic = "背包"
+    products = [p for p in eligible if p["stock"] > 0 and p["currency"] == currency and meets_checks(p, checks)
                 and (budget is None or p["price"] <= budget[1])
                 and (comparison_limit is None or p["price"] < comparison_limit)]
     if re.search(r"便宜|低价|安い|\b(?:cheaper|cheapest|less expensive)\b", query, re.I):
