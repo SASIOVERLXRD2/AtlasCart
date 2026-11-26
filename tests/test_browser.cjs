@@ -7,18 +7,23 @@ const {chromium} = require('playwright');
 const root = path.resolve(__dirname, '..');
 const python = process.env.PYTHON || 'python3';
 const pythonServer = `
-import json, threading, tempfile, socket, base64, struct, zlib, hashlib, os, io
+import json, threading, tempfile, socket, base64, struct, zlib, hashlib, os
 os.environ['LANGFUSE_TRACING_ENABLED'] = 'false'
 from pathlib import Path
-from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, SimpleHTTPRequestHandler
 import uvicorn
 import httpx
 import backend.app as api
 from backend import integrations
 def offline_text(messages):
  question = messages[-1]['content'].splitlines()[0]
- assert question not in {'用户：预算300美元可以买什么？', '用户：What can I buy for $300?', '用户：这款多少钱？'}
- limits = {'用户：我的预算就三百块可以买什么': 30000, '用户：我只有三百块钱，能买啥？': 30000,
+ assert question not in {'用户：预算300美元可以买什么', '用户：What can I buy for $300', '用户：这款多少钱',
+                         '用户：Who are you', '用户：给耳机写一首诗'}
+ if '浏览器无效编号夹具' in question:
+  candidates = json.loads(messages[-1]['content'].splitlines()[-1].split('：', 1)[1])
+  assert {p['id'] for p in candidates} == {54}
+  return '{"intent":"shopping","status":"matched","product_ids":[54,13]}'
+ limits = {'用户：我的预算就三百块可以买什么': 30000, '用户：我只有三百块钱,能买啥': 30000,
            '用户：预算256.03元可以买什么': 25603}
  if question in limits:
   limit = limits[question]
@@ -27,20 +32,30 @@ def offline_text(messages):
   assert candidates and all(p['currency'] == 'CNY' and p['price'] <= limit for p in candidates)
   if limit == 25603:
    assert {p['price'] for p in candidates if p['id'] in {49,50,51}} == {25602,25603}
-   return '{"product_ids":[51,50,49]}'
-  return '{"product_ids":[54,1,5,999999]}'
+   return '{"intent":"shopping","status":"matched","product_ids":[50,49]}'
+  return '{"intent":"shopping","status":"matched","product_ids":[54,1]}'
  if '商品资料草稿' in messages[0]['content']:
   return json.dumps({'description':'用于浏览器验证的跨境商品，具体使用条件请向商家确认。',
    'en':'Browser test item','ja':'ブラウザテスト商品','tags':['测试'],
    'description_translations':{'en':'A cross-border test item. Confirm usage requirements with the merchant.',
     'ja':'テスト用の越境商品です。使用条件は販売者にご確認ください。'}},ensure_ascii=False)
- return '请告诉我你的预算和用途。'
-def offline_model(request, **kwargs):
- messages = json.loads(request.data)['messages']
- return io.BytesIO(json.dumps({'model':'browser-test-model',
-  'usage':{'prompt_tokens':300,'completion_tokens':132,'total_tokens':432},
-  'choices':[{'message':{'content':offline_text(messages)}}]}).encode())
-integrations.urlopen = offline_model
+ return '{"intent":"shopping","status":"need_clarification","product_ids":[]}'
+class TextProvider(BaseHTTPRequestHandler):
+ def log_message(self, *args): pass
+ def do_POST(self):
+  body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  messages=body['messages']
+  if '商品资料草稿' not in messages[0]['content']:
+   assert len(messages)==2 and body['temperature']==0 and body['enable_thinking'] is False
+   assert body['response_format']=={'type':'json_object'}
+  raw=json.dumps({'model':'browser-test-model',
+   'usage':{'prompt_tokens':300,'completion_tokens':132,'total_tokens':432},
+   'choices':[{'message':{'content':offline_text(messages)}}]}).encode()
+  self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers()
+  self.wfile.write(raw)
+text_provider=ThreadingHTTPServer(('127.0.0.1',0),TextProvider)
+threading.Thread(target=text_provider.serve_forever,daemon=True).start()
+integrations.QWEN_BASE_URL = f'http://127.0.0.1:{text_provider.server_port}'
 integrations.QWEN_API_KEY = 'browser-test-key'
 async def bundle_model(self, url, *, json, **kwargs):
  import json as serializer
@@ -300,7 +315,7 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     }
     const drawerSettled=()=>page.waitForFunction(()=>Math.abs(document.querySelector('#guide-drawer').getBoundingClientRect().right-innerWidth)<1);
     async function guideTurn(text){
-      await page.click('#open-guide');
+      if(!await page.locator('#guide-drawer.open').count())await page.click('#open-guide');
       await page.fill('#chat-input',text);
       const sent=page.waitForResponse(response=>response.url().endsWith('/store/agent/chat')&&response.request().method()==='POST');
       await page.click('#chat-form button');
@@ -348,12 +363,25 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await checkOpenBudget('wording','我只有三百块钱，能买啥？',2,budgetOptions);
     await page.setViewportSize({width:1280,height:720});
     await checkOpenBudget('exact-cents','预算256.03元可以买什么',3,[[50,'CNY',25603],[49,'CNY',25602]]);
+    for(const text of ['你好！','Who are you?','ありがとうございます。','给耳机写一首诗']){
+      const {data,reply}=await guideTurn(text);
+      assert.equal(data.intent.type,'non_business');
+      assert.equal(data.strategy,'direct');
+      assert.equal(await reply.locator('[data-chat-product],.chat-quote').count(),0);
+      assert.match(await reply.locator('.chat-text').innerText(),/AtlasCart/);
+    }
+    await drawerSettled();await screenshot('guide-grounding-non-business');
     const followupPrice=await guideTurn('这款多少钱？');
     assert.equal(followupPrice.data.strategy,'direct');
     assert.equal(followupPrice.data.retrieval_source,'conversation_context');
     assert.equal(followupPrice.data.products[0].price,25603);
     assert.equal(await followupPrice.reply.locator('[data-chat-product="50"]').getAttribute('href'),'/#product/50');
     await drawerSettled();await screenshot('guide-open-budget-exact-followup');
+    const invalid=await guideTurn('阳台植物口渴了怎么办（浏览器无效编号夹具）');
+    assert.equal(invalid.data.model_issue,'invalid_response');
+    assert.equal(invalid.data.match_status,'unavailable');
+    assert.equal(await invalid.reply.locator('[data-chat-product]').count(),0);
+    await drawerSettled();await screenshot('guide-grounding-invalid-response');
     await page.click('#close-guide');
     for(const [prompt,label] of [['预算300美元可以买什么？','currency-zh'],['What can I buy for $300?','currency-en']]){
       const {data,reply}=await guideTurn(prompt);
@@ -853,6 +881,10 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.deepEqual(active.data.products.map(p=>p.id),[5]);
     await checkChatTimes('shopping',active.data);
     await drawerSettled();await screenshot('chat-headphones-active-mobile');
+    const diving=await guideTurn('我想买能潜水的完全防水背包');
+    assert.equal(diving.data.match_status,'no_match');
+    assert.equal(await diving.reply.locator('[data-chat-product]').count(),0);
+    await drawerSettled();await screenshot('guide-grounding-diving-no-match');
     await page.click('#close-guide');
     const merchant=(await (await fetch(api+'/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({email:'merchant@example.com',password:'merchant1234'})})).json()).data;

@@ -60,10 +60,10 @@ docker compose --env-file .env.langfuse -f compose.langfuse.yml down
 | `catalog.retrieve` | retriever | 真实目录规模、命中商品 ID、检索来源 |
 | `search_products` / `quote_bundle` | tool | 组单实际检索与计价的耗时、工具校验或整组报价核验结果 |
 | `support.lookup` | tool | 本人订单及售后只读查询的实际耗时 |
-| `qwen.chat` | generation | 模型、temperature、实际 token、调用失败 |
+| `qwen.chat` | generation | 模型、请求参数、实际 token、调用失败；普通导购只发送本轮问句与已筛选候选 |
 | `qwen.bundle` | generation | 组单模型每轮实际 token 和请求状态 |
 
-每轮独立 trace；登录用户使用服务端验证的用户 ID 及 `conversation_id` 关联用户和会话，导购与售后使用不同会话。匿名导购不虚构持久会话，不从账号对象添加邮箱、地址，不记录认证 token 或 API 密钥。开启正文后用户自己在消息中填写的个人信息也会随消息上传。上架不是聊天，不虚构会话 ID。
+每轮独立 trace；登录用户使用服务端验证的用户 ID 及 `conversation_id` 关联用户和会话，导购与售后使用不同会话。匿名导购不虚构持久会话，不从账号对象添加邮箱、地址，不记录认证 token 或 API 密钥。开启正文后用户自己在本轮消息中填写的个人信息也会随消息上传。上架不是聊天，不虚构会话 ID。
 
 提示词来自现有业务代码，版本标签为 `shopping-catalog-bundle-v1`、`support-rules-v1`、`listing-copy-v1`，应用版本为 `BUILD_ID`。组单观察只记录工具状态、核验结果及用量，正文和模型原文不会导出。其他分支在正文采集开启时可检查实际模型请求、模型原始输出和应用最终答复。修改提示词时同步修改对应版本标签。
 

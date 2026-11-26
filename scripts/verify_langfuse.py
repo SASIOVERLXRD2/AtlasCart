@@ -37,7 +37,7 @@ def main():
                     return response.json()["data"]
                 consumer = {"Authorization": "Bearer " + post("auth/login", {"email": "demo@example.com", "password": "demo1234"})["token"]}
                 merchant = {"Authorization": "Bearer " + post("auth/login", {"email": "merchant@example.com", "password": "merchant1234"})["token"]}
-                guide = post("store/agent/chat", {"message": "还没确定买什么，请帮我明确需求。"}, consumer)
+                guide = post("store/agent/chat", {"message": "想给经常出门的朋友买份实用礼物"}, consumer)
                 post("store/agent/chat", {"message": "旅行背包", "conversation_id": guide["conversation_id"]}, consumer)
                 post("store/agent/support", {"message": "我想了解退货流程", "email": "demo@example.com"}, consumer)
                 post("merchant/listing-drafts/generate", {"title": "观测验证旅行背包", "category": "旅行装备", "price_cny": 10000, "stock": 1}, merchant)

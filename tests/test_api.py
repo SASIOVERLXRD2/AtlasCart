@@ -12,6 +12,7 @@ from threading import Barrier
 from unittest.mock import patch
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from unicodedata import normalize
 import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backend.app as app_module
@@ -185,14 +186,12 @@ class CommerceApiTest(unittest.TestCase):
         other_headers = {'Authorization': f"Bearer {other['token']}"}
         self.assertEqual(self.client.get(f"/api/v1/store/agent/conversations/{first['conversation_id']}", headers=other_headers).status_code, 404)
 
-    def test_long_term_context_is_injected_into_real_llm_branch(self):
-        with patch.object(app_module, 'qwen_chat', return_value='已记住你的预算。') as mocked:
-            first = self.client.post('/api/v1/store/agent/chat', headers=self.consumer_headers,
-                json={'message': '我更关注轻量和便携', 'region': 'CN'}).json()['data']
-            self.client.post('/api/v1/store/agent/chat', headers=self.consumer_headers,
-                json={'message': '预算是 500 元', 'region': 'CN', 'conversation_id': first['conversation_id']})
-            messages = mocked.call_args[0][0]
-            self.assertTrue(any(item['content'] == '我更关注轻量和便携' for item in messages if item['role'] == 'user'))
+    def test_bare_budget_and_recommendations_do_not_recall_products(self):
+        prior = self.bundle_chat('旅行便携咖啡滤杯')
+        with patch.object(app_module, 'qwen_chat', side_effect=AssertionError('Unexpected model call')):
+            for text in ('预算', '推荐', 'Budget', 'Recommend', '予算', 'おすすめ'):
+                result = self.bundle_chat(text, conversation_id=prior['conversation_id'])
+                self.assertEqual((result['retrieval_source'], result['products']), ('clarification', []))
 
     def test_product_images_categories_and_merchant_shipment_checkpoints(self):
         categories = self.client.get('/api/v1/catalog/categories').json()['data']
@@ -314,8 +313,6 @@ class CommerceApiTest(unittest.TestCase):
 
     def test_qwen_branch_listing_autofill_and_amap_map_contract(self):
         with patch.object(app_module, 'qwen_chat', return_value='{"description":"适合城市出行的测试新品详情。","en":"Test New Product","ja":"テスト新商品","description_translations":{"en":"A new product for city trips.","ja":"都市へのお出かけに適したテスト商品です。"},"tags":["便携"]}'):
-            fuzzy = self.client.post('/api/v1/store/agent/chat', json={'message':'我想买点东西，但还没想好','region':'CN'}).json()['data']
-            self.assertEqual(fuzzy['strategy'], 'qwen')
             draft = self.client.post('/api/v1/merchant/listing-drafts/generate', headers=self.merchant_headers,
                 json={'title':'测试新品','category':'户外生活','price_cny':1234,'stock':7}).json()['data']
             self.assertEqual(draft['generation_source'], 'qwen')
@@ -369,12 +366,13 @@ class CommerceApiTest(unittest.TestCase):
 
     def test_model_usage_actual_http_response_and_run_detail_permissions(self):
         import backend.integrations as integrations
-        payload = {"model": "qwen-test", "choices": [{"message": {"content": '{"product_ids":[]}'}}],
+        question = '想买份礼物'
+        payload = {"model": "qwen-test", "choices": [{"message": {"content": '{"intent":"shopping","status":"need_clarification","product_ids":[]}'}}],
                    "usage": {"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168}}
         with patch.object(integrations, 'QWEN_API_KEY', 'test-key'), \
              patch.object(integrations, 'urlopen', side_effect=lambda *args, **kwargs: io.BytesIO(json.dumps(payload).encode())), \
              patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
-            result = self.client.post('/api/v1/store/agent/chat', json={'message': '还没确定想买哪种东西'}).json()['data']
+            result = self.client.post('/api/v1/store/agent/chat', json={'message': question}).json()['data']
         detail = self.client.get(f'/api/v1/merchant/agent-runs/{result["run_id"]}', headers=self.merchant_headers)
         self.assertEqual(detail.status_code, 200)
         data = detail.json()['data']
@@ -391,12 +389,12 @@ class CommerceApiTest(unittest.TestCase):
         with patch.object(integrations, 'QWEN_API_KEY', 'test-key'), \
              patch.object(integrations, 'urlopen', side_effect=OSError('offline')), \
              patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
-            fallback = self.client.post('/api/v1/store/agent/chat', json={'message': '还没确定想买哪种东西'}, headers=self.merchant_headers).json()['data']
+            fallback = self.client.post('/api/v1/store/agent/chat', json={'message': question}, headers=self.merchant_headers).json()['data']
         fallback_detail = self.client.get(f'/api/v1/merchant/agent-runs/{fallback["run_id"]}', headers=self.merchant_headers).json()['data']
         self.assertIsNone(fallback_detail['usage']['total_tokens'])
         self.assertEqual(fallback_detail['usage']['source'], 'unavailable')
         self.assertTrue(fallback_detail['content_visible'])
-        self.assertEqual(fallback_detail['input_text'], '还没确定想买哪种东西')
+        self.assertEqual(fallback_detail['input_text'], question)
         for reported in (None, {"prompt_tokens": 9}):
             response = {**payload, "usage": reported}
             usage = {}
@@ -613,7 +611,7 @@ class CommerceApiTest(unittest.TestCase):
             single = followup('预算 300 元的背包')
             self.assertEqual(single['retrieval_source'], 'current_message')
             self.assertTrue(single['products'])
-            self.assertTrue(all('背包' in p['title'] and p['price'] <= 30000 for p in single['products']))
+            self.assertTrue(all(p['id'] in {1, 13} and p['price'] <= 30000 for p in single['products']))
             base = self.bundle_chat('组单，背包必选，耳机优先，总预算 500 元')
             self.assertEqual(followup('另外算运费吗')['retrieval_source'], 'shipping_rules')
             browse = self.bundle_chat('背包和耳机')
@@ -650,7 +648,7 @@ class CommerceApiTest(unittest.TestCase):
                 self.assertEqual(failed_quote['total'], total)
         single = self.bundle_chat('一件背包，预算 300 元')
         self.assertEqual(single['retrieval_source'], 'current_message')
-        self.assertEqual([(item['url'], item['price']) for item in single['products']], [('/#product/1', 26900)])
+        self.assertEqual([(item['url'], item['price']) for item in single['products']], [('/#product/1', 26900), ('/#product/13', 18900)])
 
     def test_bundle_budget_revision_and_switch_keep_tasks_separate(self):
         base_prompt = '寄美国、$100 含运税，背包必选、耳机优先、一件出差配件'
@@ -675,9 +673,7 @@ class CommerceApiTest(unittest.TestCase):
                 if region == 'CN':
                     with patch.object(app_module, 'qwen_chat', return_value=None) as model:
                         self.assertEqual(self.bundle_chat('有便宜一点的吗？', **context)['products'], [])
-                    model_input = [turn['content'] for turn in model.call_args.args[0]]
-                    self.assertNotIn(base_prompt, model_input)
-                    self.assertNotIn(base['message'], model_input)
+                    model.assert_not_called()
         with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), self.bundle_model(iter([search, quote]), []):
             base = self.bundle_chat(base_prompt)
         context = {'conversation_id': base['conversation_id']}
@@ -704,7 +700,7 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(lower['products'], [])
         switched = self.bundle_chat('改买背包', **context)
         self.assertEqual(switched['retrieval_source'], 'current_message')
-        self.assertEqual([item['url'] for item in switched['products']], ['/#product/1'])
+        self.assertEqual([item['url'] for item in switched['products']], ['/#product/1', '/#product/13'])
 
     def test_guide_open_budget_calls_qwen_with_and_without_glass_history(self):
         with app_module.db() as conn:
@@ -718,8 +714,7 @@ class CommerceApiTest(unittest.TestCase):
             'model': 'qwen-test',
             'usage': {'prompt_tokens': 123, 'completion_tokens': 45, 'total_tokens': 168},
             'choices': [{'message': {'content': json.dumps({
-                'product_ids': [1, 2, 4, 999999, True, '3', 3, 3, 54],
-                'message': '这些商品一起买不超过预算', 'url': 'https://unverified.example/product',
+                'intent': 'shopping', 'status': 'matched', 'product_ids': [3, 3, 54],
             })}}],
         }
         prompts = ('我的预算就三百块可以买什么', '我就三百块钱，能买什么？', '我有三百块钱，能买什么？',
@@ -739,7 +734,7 @@ class CommerceApiTest(unittest.TestCase):
                 request = json.loads(provider.call_args.args[0].data)
                 self.assertEqual([m['role'] for m in request['messages']], ['system', 'user'])
                 self.assertIn('30000 CNY', request['messages'][0]['content'])
-                current_query = prompt.removeprefix('不要玻璃杯了，')
+                current_query = normalize('NFKC', prompt.removeprefix('不要玻璃杯了，')).rstrip('?')
                 self.assertEqual(request['messages'][-1]['content'].splitlines()[0], f'用户：{current_query}')
                 candidates = json.loads(request['messages'][-1]['content'].splitlines()[-1].split('：', 1)[1])
                 self.assertTrue(all(p['currency'] == 'CNY' and p['price'] <= 30000 for p in candidates))
@@ -760,13 +755,14 @@ class CommerceApiTest(unittest.TestCase):
         conn = app_module.db()
         conn.executemany('UPDATE products SET price_cny=? WHERE id=?', [(25602, 4), (25603, 3), (25604, 1)])
         conn.commit(); conn.close()
-        reply = {'choices': [{'message': {'content': '{"product_ids":[1,3,4,54,5]}'}}]}
         for prompt, region, lang, currency, limit, expected in (
             ('预算256.03元可以买什么', 'CN', 'zh', 'CNY', 25603, [3, 4, 54]),
             ('What can I buy for $36?', 'US', 'en', 'USD', 3600, [1, 3, 4]),
             ('What can I buy under $36?', 'US', 'en', 'USD', 3599, [1, 3, 4]),
             ('予算3000円で何が買えますか？', 'JP', 'ja', 'JPY', 3000, [54]),
         ):
+            reply = {'choices': [{'message': {'content': json.dumps(
+                {'intent': 'shopping', 'status': 'matched', 'product_ids': expected})}}]}
             with self.subTest(region=region), \
                  patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), \
                  patch.object(integrations, 'urlopen', return_value=io.BytesIO(json.dumps(reply).encode())) as provider, \
@@ -786,7 +782,7 @@ class CommerceApiTest(unittest.TestCase):
         with app_module.db() as conn:
             conn.executemany('UPDATE products SET price_cny=? WHERE id=?', [(25603, 3), (25604, 1)])
         conn.close()
-        reply = {'choices': [{'message': {'content': '{"product_ids":[1,3]}'}}]}
+        reply = {'choices': [{'message': {'content': '{"intent":"shopping","status":"matched","product_ids":[3]}'}}]}
         with patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), \
              patch.object(integrations, 'urlopen', side_effect=lambda *args, **kwargs: io.BytesIO(json.dumps(reply).encode())) as provider, \
              patch.object(app_module, 'qwen_chat', integrations.qwen_chat):
@@ -800,7 +796,8 @@ class CommerceApiTest(unittest.TestCase):
                     if legacy:
                         with app_module.db() as conn:
                             conn.execute("""UPDATE conversation_messages
-                                            SET metadata=json_set(metadata, '$.guide_budget', 256.03)
+                                            SET metadata=json_set(json_remove(metadata, '$.guide_topic', '$.guide_limit',
+                                                '$.guide_checks', '$.guide_exclusions'), '$.guide_budget', 256.03)
                                             WHERE conversation_id=? AND role='assistant'""", (cid,))
                         conn.close()
                     before = provider.call_count
@@ -815,7 +812,7 @@ class CommerceApiTest(unittest.TestCase):
         with app_module.db() as conn:
             conn.execute('UPDATE products SET price_cny=30001 WHERE id=1')
         conn.close()
-        for content, expected in (('{"product_ids":[1,3]}', [3]), ('折叠速干旅行毛巾，预算 1 元', [4])):
+        for content in ('{"intent":"shopping","status":"matched","product_ids":[1,3]}', '折叠速干旅行毛巾，预算 1 元'):
             reply = {'choices': [{'message': {'content': content}}]}
             with self.subTest(content=content), \
                  patch.object(integrations, 'QWEN_API_KEY', 'synthetic-test-key'), \
@@ -827,8 +824,8 @@ class CommerceApiTest(unittest.TestCase):
                 candidates = json.loads(messages[-1]['content'].splitlines()[-1].split('：', 1)[1])
                 self.assertTrue(candidates)
                 self.assertTrue(all(p['currency'] == 'CNY' and p['price'] <= 30000 for p in candidates))
-                self.assertEqual(result['strategy'], 'qwen')
-                self.assertEqual([p['id'] for p in result['products']], expected)
+                self.assertEqual((result['strategy'], result['model_issue'], result['products']),
+                                 ('local_fallback', 'invalid_response', []))
 
     def test_guide_open_budget_clarifies_explicit_currency_mismatch_offline(self):
         prior = self.bundle_chat('旅行便携咖啡滤杯')
@@ -995,7 +992,7 @@ class CommerceApiTest(unittest.TestCase):
         conn.execute("UPDATE products SET status='DELETED' WHERE id=3")
         conn.commit(); conn.close()
         with patch.object(app_module, 'qwen_chat',
-                return_value='{"message":"建议选择园艺浇水壶","url":"https://unverified.example/product","product_ids":[54,54,999,1,2,3,true,"54"]}') as mocked:
+                return_value='{"intent":"shopping","status":"matched","product_ids":[54,54]}') as mocked:
             result = self.client.post('/api/v1/store/agent/chat', json={'message': '阳台植物口渴了怎么办'}).json()['data']
             self.assertEqual([p['id'] for p in result['products']], [54])
             self.assertEqual(result['products'][0]['url'], '/#product/54')
@@ -1007,14 +1004,14 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(followup['retrieval_source'], 'conversation_context')
         with patch.object(app_module, 'qwen_chat', return_value='建议选择园艺浇水壶。'):
             plain = self.client.post('/api/v1/store/agent/chat', json={'message': '阳台植物口渴了怎么办'}).json()['data']
-            self.assertEqual([p['id'] for p in plain['products']], [54])
+            self.assertEqual((plain['products'], plain['model_issue']), ([], 'invalid_response'))
         empty = self.client.post('/api/v1/store/agent/chat', json={'message': '我还没有想好买什么'}).json()['data']
         self.assertEqual(empty['products'], [])
         self.assertEqual(empty['retrieval_source'], 'clarification')
 
     def test_chat_experience_model_copy_uses_only_final_cards(self):
         with patch.object(app_module, 'qwen_chat', return_value=json.dumps({
-                'status': 'matched', 'product_ids': [54, 54, True, 51, 49, 4, 9999], 'message': '虚构商品'})):
+                'intent': 'shopping', 'status': 'matched', 'product_ids': [54, 54, 51, 49, 4]})):
             result = self.bundle_chat('想买份礼物')
         self.assertEqual(result['match_status'], 'matched')
         self.assertEqual([item['id'] for item in result['products']], [54, 51, 49])
@@ -1068,9 +1065,9 @@ class CommerceApiTest(unittest.TestCase):
             self.assertIn('币种', conflict['message'])
             invalid = self.bundle_chat('List all products under ¥1.01', region='JP', language='en')
             self.assertEqual((invalid['match_status'], invalid['match_count']), ('need_clarification', None))
-            for text, ids in (('展示全部防水背包', [1]), ('列出所有快充数据线', []),
+            for text, ids in (('展示全部防泼水背包', [1]), ('列出所有快充数据线', []),
                               ('List all noise-cancelling headphones', [5]),
-                              ('列出全部售价在500元以下的防水背包和降噪耳机', [1, 5]), ('全商品を表示', None)):
+                              ('列出全部售价在500元以下的防泼水背包和降噪耳机', [1, 5]), ('全商品を表示', None)):
                 result = self.bundle_chat(text)
                 self.assertEqual(result['retrieval_source'], 'catalog_list')
                 if ids is not None:
@@ -1100,10 +1097,10 @@ class CommerceApiTest(unittest.TestCase):
         for absent in ('草稿', '库存', '哪类商品', '/#product/5'):
             self.assertNotIn(absent, result['message'])
         unclear = self.bundle_chat('我还没想好要买什么')
-        self.assertEqual((unclear['match_status'], unclear['strategy'], unclear['products']), ('need_clarification', 'local_fallback', []))
-        with patch.object(app_module, 'qwen_chat', return_value='{"status":"matched","product_ids":[5,99999]}'):
-            invalid = self.bundle_chat('我还没想好要买什么')
-        self.assertEqual((invalid['match_status'], invalid['products']), ('need_clarification', []))
+        self.assertEqual((unclear['match_status'], unclear['strategy'], unclear['products']), ('need_clarification', 'direct', []))
+        with patch.object(app_module, 'qwen_chat', return_value='{"intent":"shopping","status":"matched","product_ids":[5,99999]}'):
+            invalid = self.bundle_chat('想找份礼物')
+        self.assertEqual((invalid['match_status'], invalid['products']), ('unavailable', []))
 
     def test_chat_experience_utc_times_on_success_and_history(self):
         def check(data):
@@ -1269,7 +1266,7 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(self.client.get('/api/v1/store/agent/conversations?channel=shopping').json()['data'][0]['id'], guide['conversation_id'])
         with patch.object(app_module, 'qwen_chat', return_value=None) as model:
             result = self.client.post('/api/v1/store/agent/chat',
-                json={'message': '想买别的东西'}).json()['data']
+                json={'message': '想买份礼物'}).json()['data']
             self.assertEqual(result['intent']['type'], 'shopping')
             self.assertFalse(any('我要退货' in turn['content'] for turn in model.call_args[0][0]))
             self.assertTrue(all(set(turn) == {'role', 'content'} for turn in model.call_args[0][0]))
@@ -1776,7 +1773,7 @@ class CommerceApiTest(unittest.TestCase):
             cid = response.json()['data']['conversation_id']; conversations.append((headers, cid, message))
             self.assertEqual(len(self.client.get('/api/v1/store/agent/conversations', headers=headers).json()['data']), 1)
         self.assertEqual(len({c[1] for c in conversations}), 3)
-        for own_headers, own_cid, own_message in conversations:
+        for own_headers, own_cid, _ in conversations:
             for foreign_headers, foreign_cid, _ in conversations:
                 if foreign_cid == own_cid:
                     continue
@@ -1785,12 +1782,10 @@ class CommerceApiTest(unittest.TestCase):
                     json={'message': '继续对话', 'conversation_id': foreign_cid}).status_code, 404)
             with patch.object(app_module, 'qwen_chat', return_value='上下文隔离') as mocked:
                 self.client.post('/api/v1/store/agent/chat', headers=own_headers,
-                    json={'message': '请继续', 'conversation_id': own_cid})
+                    json={'message': '想给朋友买份礼物', 'conversation_id': own_cid})
                 context = str(mocked.call_args[0][0])
-                self.assertIn(own_message, context)
                 for _, cid, text in conversations:
-                    if cid != own_cid:
-                        self.assertNotIn(text, context)
+                    self.assertNotIn(text, context)
         self.assertEqual(self.client.post('/api/v1/store/agent/chat', headers={'Authorization': 'Bearer invalid'},
             json={'message': '我的计划'}).status_code, 401)
         self.assertEqual(self.client.post('/api/v1/store/agent/chat', headers={'Authorization': ''},

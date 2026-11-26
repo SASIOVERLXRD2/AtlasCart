@@ -124,14 +124,14 @@ class ObservabilityTest(unittest.TestCase):
         self.assertNotIn("input_text", detail)
 
     def test_real_generation_tokens_failure_and_monitoring(self):
-        model_response = {"model": "qwen-test", "choices": [{"message": {"content": '{"product_ids":[]}'}}],
+        model_response = {"model": "qwen-test", "choices": [{"message": {"content": '{"intent":"shopping","status":"need_clarification","product_ids":[]}'}}],
                           "usage": {"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168}}
         with patch.object(integrations, "QWEN_API_KEY", "model-test-only"), \
              patch.object(integrations, "urlopen", return_value=io.BytesIO(json.dumps(model_response).encode())):
-            success = self.ask("还没确定买哪类东西")
+            success = self.ask("想买份礼物")
         with patch.object(integrations, "QWEN_API_KEY", "model-test-only"), \
              patch.object(integrations, "urlopen", side_effect=OSError("provider-secret-must-not-be-exported")):
-            failure = self.ask("还没确定买哪类东西")
+            failure = self.ask("想买份礼物")
         self.assertEqual(failure["strategy"], "local_fallback")
         spans = self.spans()
         generations = [span for span in spans if span.name == "qwen.chat"]

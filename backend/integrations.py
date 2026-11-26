@@ -11,6 +11,8 @@ import json
 import hashlib
 import os
 from pathlib import Path
+from time import monotonic
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -62,7 +64,8 @@ def runtime_revision() -> str:
     return digest.hexdigest()[:16]
 
 
-def qwen_chat(messages: list[dict[str, str]], *, temperature: float = 0.2, usage: dict | None = None) -> str | None:
+def qwen_chat(messages: list[dict[str, str]], *, temperature: float = 0.2, usage: dict | None = None,
+              structured: bool = False) -> str | None:
     """Call Qwen's OpenAI-compatible endpoint, returning None on integration failure."""
     if usage is None:
         usage = {}
@@ -74,15 +77,29 @@ def qwen_chat(messages: list[dict[str, str]], *, temperature: float = 0.2, usage
     if not QWEN_API_KEY:
         return None
     endpoint = QWEN_BASE_URL.rstrip("/") + "/chat/completions"
-    body = json.dumps({"model": QWEN_MODEL, "messages": messages, "temperature": temperature}, ensure_ascii=False).encode()
-    request = Request(endpoint, data=body, headers={"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"}, method="POST")
+    parameters = ({"temperature": 0, "enable_thinking": False, "response_format": {"type": "json_object"}}
+                  if structured else {"temperature": temperature})
+    headers = {"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"}
     with observability.observation(
         name="qwen.chat", as_type="generation", model=QWEN_MODEL,
-        model_parameters={"temperature": temperature}, input=observability.content(messages),
+        model_parameters=parameters, input=observability.content(messages),
     ) as generation:
         try:
-            with urlopen(request, timeout=LLM_TIMEOUT) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+            deadline = monotonic() + LLM_TIMEOUT
+            while True:
+                body = json.dumps({"model": QWEN_MODEL, "messages": messages, **parameters}, ensure_ascii=False).encode()
+                request = Request(endpoint, data=body, headers=headers, method="POST")
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                try:
+                    with urlopen(request, timeout=remaining) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    break
+                except HTTPError as exc:
+                    if "response_format" not in parameters or not rejects_guide_parameters(exc):
+                        raise
+                    parameters = {"temperature": 0}
             usage.update(qwen_usage(payload))
             text = payload["choices"][0]["message"]["content"]
             result = text.strip() if isinstance(text, str) else None
@@ -96,11 +113,27 @@ def qwen_chat(messages: list[dict[str, str]], *, temperature: float = 0.2, usage
                     level="DEFAULT" if result else "ERROR",
                     status_message=None if result else "EmptyModelResponse",
                 )
+            if structured and not result:
+                usage["guide_error"] = "invalid_response"
             return result
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            if structured:
+                cause = exc.reason if isinstance(exc, URLError) else exc
+                usage["guide_error"] = ("timeout" if isinstance(cause, TimeoutError) else
+                                        "unavailable" if isinstance(exc, OSError) else "invalid_response")
             if generation is not None:
                 generation.update(level="ERROR", status_message=type(exc).__name__, metadata={"usage_source": "unavailable"})
             return None
+
+
+def rejects_guide_parameters(error: HTTPError) -> bool:
+    if error.code not in {400, 422}:
+        return False
+    with error:
+        detail = error.read(4096).decode("utf-8", errors="replace").casefold()
+    return (any(field in detail for field in ("response_format", "enable_thinking"))
+            and any(reason in detail for reason in ("not supported", "does not support", "unsupported",
+                                                   "unknown parameter", "unrecognized", "restricted to true", "must be true")))
 
 
 def qwen_usage(payload):
