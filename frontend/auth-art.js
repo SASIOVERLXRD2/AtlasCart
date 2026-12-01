@@ -1,6 +1,5 @@
 function bindAuthArt() {
   const view = $('#auth-view'), stage = $('.auth-showcase-stage', view), button = $('#auth-motion-toggle');
-  const story = $('.auth-story', view);
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const lanes = $$('[data-auth-lane]', stage).map((lane, index) => {
     const track = $('.auth-ribbon-track', lane);
@@ -92,22 +91,6 @@ function bindAuthArt() {
       syncAgentTimer(running);
     };
   });
-
-  if (story) {
-    story.addEventListener('pointermove', event => {
-      if (manuallyPaused || reducedMotion.matches || event.pointerType === 'touch') return;
-      const rect = story.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const x = ((event.clientX - rect.left) / rect.width - 0.5) * 24;
-      const y = ((event.clientY - rect.top) / rect.height - 0.5) * 24;
-      story.style.setProperty('--px', `${x.toFixed(1)}px`);
-      story.style.setProperty('--py', `${y.toFixed(1)}px`);
-    });
-    story.addEventListener('pointerleave', () => {
-      story.style.setProperty('--px', '0px');
-      story.style.setProperty('--py', '0px');
-    });
-  }
 
   $('#region-select')?.addEventListener('change', syncDestinations);
   button.onclick = () => {manuallyPaused = !manuallyPaused;sync()};

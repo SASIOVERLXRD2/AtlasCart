@@ -58,26 +58,36 @@ function renderProductData() {
   const target = $('#product-data-chart');
   target.classList.toggle('hidden', total === 0);
   if (!total) { productDataChart?.clear(); return; }
-  target.style.height = `${mode === 'bar' ? Math.max(420,data.length*30+60) : 440}px`;
-  target.setAttribute('aria-label', `${merchantPages.data} · ${mode === 'bar'?'平面图':'环状图'} · ${metricName}共 ${total}`);
+  target.style.height = `${mode === 'bar' ? Math.max(400,data.length*32+60) : 390}px`;
+  target.setAttribute('aria-label', `${t(merchantPages.data)} · ${t(mode === 'bar'?'平面图':'环状图')} · ${metricName}: ${total}`);
   if (!productDataChart) productDataChart = echarts.init(target, null, {renderer:'canvas'});
-  const colors = ['#247f73','#e37961','#4c81b5','#d9a73e','#7d6aa1','#5b9948','#ba6684'];
-  const option = {color:colors, animationDuration:350, textStyle:{fontFamily:'Noto Sans SC, sans-serif'},
-    tooltip:{trigger:mode==='bar'?'axis':'item',axisPointer:{type:'shadow'},renderMode:'richText'}, aria:{enabled:true}};
+  const css = getComputedStyle(target);
+  const [ink,muted,line,surface,focus] = ['--ink','--muted','--line','--surface','--focus'].map(key=>css.getPropertyValue(key).trim());
+  const colors = ['#83aaff','#bd9ef3','#ef94c2','#f5ba80','#73c9d6','#afc58a','#d6a7df'];
+  const compact=target.clientWidth < 540;
+  const option = {color:colors, animation:!motionPreference.matches&&!document.hidden, animationDuration:300,
+    textStyle:{fontFamily:'Noto Sans SC, sans-serif',color:ink},
+    tooltip:{trigger:mode==='bar'?'axis':'item',axisPointer:{type:'shadow',shadowStyle:{color:'#c2bbff18'}},
+      renderMode:'richText',confine:true,backgroundColor:surface,borderColor:line,textStyle:{color:ink}},
+    aria:{enabled:true}};
   if (mode === 'bar') {
-    option.grid = {left:8, right:44, top:16, bottom:30,containLabel:true};
-    option.xAxis = {type:'value', minInterval:1};
+    option.grid = {left:4, right:38, top:16, bottom:26,containLabel:true};
+    option.xAxis = {type:'value',minInterval:1,splitNumber:compact?3:5,axisLabel:{color:muted},
+      splitLine:{lineStyle:{color:line,type:'dashed'}}};
     option.yAxis = {type:'category', inverse:true, data:data.map(item=>t(item.name)), axisTick:{show:false},triggerEvent:true,
-      axisLabel:{width:state.lang==='en'?132:100,overflow:'break'}};
+      axisLine:{lineStyle:{color:line}},axisLabel:{width:compact?88:148,overflow:'break',color:ink}};
     option.series = [{type:'bar', name:metricName, data:data.map((item,index)=>({value:item[metric],itemStyle:{color:colors[index%colors.length]}})),
-      barMaxWidth:18, label:{show:true, position:'right'}, blur:{itemStyle:{opacity:.2}},
-      emphasis:{focus:'self',itemStyle:{color:'#106b59',borderColor:'#164b40',borderWidth:2,shadowBlur:16,shadowColor:'rgba(16,107,89,.4)'},label:{fontWeight:'bold',fontSize:15}}}];
+      itemStyle:{borderRadius:[0,4,4,0]},barMaxWidth:18,label:{show:true,position:'right',color:ink},
+      blur:{itemStyle:{opacity:.34}},emphasis:{focus:'self',itemStyle:{borderColor:focus,borderWidth:2},label:{fontWeight:'bold',color:focus}}}];
   } else if (mode === 'donut') {
-    option.legend = {type:'scroll', bottom:0};
-    option.series = [{type:'pie', name:metricName, radius:['42%','68%'], center:['50%','44%'],
-      label:{show:false},blur:{itemStyle:{opacity:.2}},emphasis:{focus:'self',scale:true,scaleSize:12,label:{show:true,formatter:'{b}\n{c} ({d}%)',fontWeight:'bold'},itemStyle:{borderWidth:3,borderColor:'#fff',shadowBlur:18,shadowColor:'rgba(38,50,56,.4)'}},
+    option.legend = {type:'scroll',bottom:8,left:8,right:8,textStyle:{color:ink},
+      pageTextStyle:{color:muted},pageIconColor:ink,pageIconInactiveColor:line};
+    option.series = [{type:'pie',name:metricName,radius:['49%','71%'],center:['50%','46%'],
+      label:{show:false},itemStyle:{borderColor:surface,borderWidth:2},blur:{itemStyle:{opacity:.38}},
+      emphasis:{focus:'self',scale:true,scaleSize:5,itemStyle:{borderWidth:2,borderColor:focus}},
       data:data.filter(item=>item[metric]>0).map(item=>({name:t(item.name),value:item[metric]}))}];
-    option.title = {text:String(total), subtext:metricName, left:'center', top:'36%', textStyle:{fontSize:26,color:'#263238'}};
+    option.title = {text:String(total),subtext:metricName,left:'center',top:'39%',padding:0,itemGap:5,
+      textStyle:{fontSize:26,color:ink},subtextStyle:{color:muted,fontSize:11}};
   }
   productDataChart.setOption(option, true);
   productDataChart.resize();
@@ -106,5 +116,15 @@ function bindWorkbench() {
   $$('[data-chart-view]').forEach(button => button.onclick = () => {state.chartView=button.dataset.chartView;renderProductData()});
   $('#product-data-metric').onchange = renderProductData;
   window.addEventListener('hashchange', routeWorkbench);
-  new ResizeObserver(() => productDataChart?.resize()).observe($('#product-data-chart'));
+  new ResizeObserver(([entry]) => {
+    if(productDataChart&&entry.contentRect.width){
+      const wasCompact=productDataChart.getWidth()<540;
+      if(wasCompact!==(entry.contentRect.width<540))renderProductData();
+      else productDataChart.resize();
+    }
+  }).observe($('#product-data-chart'));
+  motionPreference.addEventListener('change',renderProductData);
+  document.addEventListener('visibilitychange',()=>{
+    if(productDataChart)productDataChart.setOption({animation:!document.hidden&&!motionPreference.matches});
+  });
 }

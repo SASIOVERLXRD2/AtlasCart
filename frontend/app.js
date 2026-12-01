@@ -1,8 +1,9 @@
-const FRONTEND_BUILD = '2026-11-13-auth-floating-products';
+const FRONTEND_BUILD = '2026-12-01-nebula';
 const API = 'http://127.0.0.1:8188/api/v1';
 const state = { region:'CN', lang:'zh', products:[], favorites:[], cart:[], selectedCartIds:[], checkoutItems:[], searchHistory:[], listingDrafts:[], query:'', view:'store', layout:'grid', token:localStorage.getItem('atlas_token')||'', user:null, pendingView:'', productRequest:0, merchantRequest:0, conversations:{shopping:'',support:''}, chatChannel:'shopping', identityVersion:0, chatBusy:false, memoryReady:true };
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
+const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
 state.region=['CN','US','JP'].includes(localStorage.getItem('atlas_region'))?localStorage.getItem('atlas_region'):'CN';
 state.lang={CN:'zh',US:'en',JP:'ja'}[state.region];
 function apiError(body){ if(Array.isArray(body.detail)) return body.detail.map(x=>x.msg||x.message||String(x)).join('；'); return body.detail||body.message||'请求失败'; }
@@ -44,7 +45,7 @@ function resetPrivateState(){
   $('#support-messages').innerHTML='';addChat('你好！请提供平台订单号或完整运单号，我可以查询订单、物流与退货退款进度。','assistant','support');
   selectChatChannel('shopping');
   $('#chat-input').value='';$('#chat-input').disabled=false;$('#chat-form button').disabled=false;
-  $('#guide-drawer').classList.remove('open');$('#modal').classList.add('hidden');$('#modal-content').innerHTML='';
+  setGuideOpen(false);$('#modal').classList.add('hidden');$('#modal-content').innerHTML='';
   updateCartCount();switchView('store');
   renderSearchHistory();
 }
@@ -102,7 +103,7 @@ async function loadCart(){
 }
 async function changeMarket(region){
   state.region=region;state.lang={CN:'zh',US:'en',JP:'ja'}[region];
-  localStorage.setItem('atlas_region',region);applyLocale();
+  localStorage.setItem('atlas_region',region);applyLocale();syncAgentState();
   const select=$('#region-select');select.disabled=true;
   const modalOpen=!$('#modal').classList.contains('hidden'),chatDraft=$('#chat-input').value;
   const checkout=modalOpen?$('#checkout-form'):null,values=checkout?Object.fromEntries(new FormData(checkout)):null;
@@ -133,7 +134,19 @@ async function changeMarket(region){
     $('#chat-input').value=chatDraft;
   }catch(error){toast(error.message)}finally{select.disabled=false}
 }
-function switchView(view){if((view==='orders'||view==='favorites'||view==='merchant')&&!state.user){state.pendingView=view;showAuth();return}if(view==='merchant'&&state.user.role!=='merchant'){toast('当前账号只能查看用户页面');return}if((view==='orders'||view==='favorites')&&state.user.role!=='consumer'){toast('当前账号只能查看商家后台');return}state.view=view;document.body.classList.toggle('auth-screen',view==='auth');$$('.view').forEach(x=>x.classList.toggle('active-view',x.id===`${view}-view`));$$('.nav-btn').forEach(x=>x.classList.toggle('active',x.dataset.view===view));if(view==='orders')loadOrders();if(view==='favorites')loadFavorites();if(view==='merchant'){setMerchantPage(location.hash.startsWith('#merchant/')?location.hash.split('/')[1]:'overview');loadMerchant()}else if(view!=='auth'&&location.hash.startsWith('#merchant/'))history.replaceState(null,'',`#${view}`);scheduleCarousel();window.scrollTo({top:0,behavior:'smooth'})}
+function switchView(view){
+  if((view==='orders'||view==='favorites'||view==='merchant')&&!state.user){state.pendingView=view;showAuth();return}
+  if(view==='merchant'&&state.user.role!=='merchant'){toast('当前账号只能查看用户页面');return}
+  if((view==='orders'||view==='favorites')&&state.user.role!=='consumer'){toast('当前账号只能查看商家后台');return}
+  state.view=view;document.body.dataset.view=view;document.body.classList.toggle('auth-screen',view==='auth');syncAgentState();
+  $$('.view').forEach(x=>x.classList.toggle('active-view',x.id===`${view}-view`));
+  $$('.nav-btn').forEach(x=>x.classList.toggle('active',x.dataset.view===view));
+  if(view==='orders')loadOrders();
+  if(view==='favorites')loadFavorites();
+  if(view==='merchant'){setMerchantPage(location.hash.startsWith('#merchant/')?location.hash.split('/')[1]:'overview');loadMerchant()}
+  else if(view!=='auth'&&location.hash.startsWith('#merchant/'))history.replaceState(null,'',`#${view}`);
+  scheduleCarousel();window.scrollTo({top:0,behavior:motionPreference.matches?'instant':'smooth'});
+}
 function renderSearchHistory(){
   const box=$('#search-history');if(!box)return;
   if(!state.user||state.user.role!=='consumer'||!state.searchHistory.length){box.classList.add('hidden');box.innerHTML='';return}
@@ -223,7 +236,7 @@ function closeProductDetail(){
 function routeProduct(){
   const match=/^#product\/([1-9]\d*)$/.exec(location.hash);
   if(!match){if($('#detail-close'))$('#modal').classList.add('hidden');return}
-  switchView('store');$('#guide-drawer').classList.remove('open');
+  switchView('store');setGuideOpen(false);
   showProductDetail(Number(match[1]));
 }
 async function addCart(id){
@@ -237,6 +250,11 @@ async function addCart(id){
   if(!(await persistCart())){if(version===state.identityVersion){state.cart=previous;state.selectedCartIds=selected;updateCartCount()}return false}
   if(version!==state.identityVersion)return false;
   api('/store/events',{method:'POST',body:JSON.stringify({event_type:'cart_add',product_id:id,region:state.region})}).catch(()=>{});
+  if(!motionPreference.matches&&!document.hidden){
+    const count=$('#cart-count');
+    count.getAnimations().forEach(animation=>animation.cancel());
+    count.animate([{transform:'scale(1)'},{transform:'scale(1.23)'},{transform:'scale(1)'}],{duration:260,easing:'ease-out'});
+  }
   toast('已加入购物车 · 可在结算时查看到手价');return true;
 }
 function selectedCartItems(){return state.cart.filter(item=>state.selectedCartIds.includes(item.product_id))}
@@ -248,6 +266,7 @@ async function showCart(refresh=true){if(!state.user){showAuth('login');toast('�
 function showCheckout(quote){if(state.user?.role==='merchant'){toast('请使用消费者账号下单');return}if(!state.user){showAuth('login');return}const box=$('#modal-content');box.innerHTML=`<h2>确认收货信息</h2><p style="color:var(--muted);font-size:13px">${quote.region.name} · ${money(quote.total,quote.region.currency)} 到手价（模拟支付）</p><p class="form-note">统一发货地址：上海市浦东新区世纪大道1号</p><form id="checkout-form" class="form-grid"><label>收货人<input name="customer_name" required value="${escapeHtml(state.user.display_name)}"></label><label>邮箱<input name="email" type="email" readonly value="${escapeHtml(state.user.email)}"></label><label>收货地址<input name="address" required placeholder="请输入收货地址"></label><div class="form-actions"><button type="button" class="outline-btn" id="back-cart">返回购物车</button><button class="primary-btn">确认下单（模拟）</button></div></form>`;$('#back-cart').onclick=()=>showCart();$('#checkout-form').onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));try{const r=await api('/store/orders',{method:'POST',body:JSON.stringify({...data,region:state.region,items:state.checkoutItems.length?state.checkoutItems:state.cart})});const orderedIds=new Set((state.checkoutItems.length?state.checkoutItems:state.cart).map(item=>item.product_id));state.cart=state.cart.filter(item=>!orderedIds.has(item.product_id));state.checkoutItems=[];state.selectedCartIds=state.cart.map(item=>item.product_id);updateCartCount();await loadCart();$('#modal').classList.add('hidden');toast(`订单 ${r.data.id} 已创建`);switchView('orders')}catch(err){toast(err.message)}}}
 function selectChatChannel(channel){
   state.chatChannel=channel;
+  syncAgentState();
   $$('[data-chat-messages]').forEach(box=>box.classList.toggle('hidden',box.dataset.chatMessages!==channel));
   $$('[data-chat-channel]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.chatChannel===channel)));
   $('#chat-title').textContent=channel==='shopping'?'Atlas 商品导购':'Atlas 售后客服';
@@ -269,9 +288,25 @@ async function loadChatSuggestions(){
     }catch{ /* Unavailable suggestions never block chat. */ }
   }
 }
+function syncAgentState(thinking=false){
+  const open=$('#guide-drawer').classList.contains('open');
+  document.body.dataset.agentState=open?(thinking?'thinking':'open'):'closed';
+}
+function setGuideOpen(open){
+  const drawer=$('#guide-drawer');
+  drawer.classList.toggle('open',open);
+  drawer.inert=!open;
+  syncAgentState();
+}
+let guideTrigger;
+function closeGuide(){
+  setGuideOpen(false);
+  if(guideTrigger?.isConnected)guideTrigger.focus();
+}
 function openGuide(channel='shopping'){
   if(channel==='support'&&state.user?.role!=='consumer'){if(!state.user)showAuth();toast('请登录消费者账号使用售后客服');return}
-  $('#guide-drawer').classList.add('open');selectChatChannel(channel);$('#chat-input').focus();
+  if($('#guide-drawer').inert)guideTrigger=document.activeElement;
+  setGuideOpen(true);selectChatChannel(channel);$('#chat-input').focus();
 }
 function chatMessages(channel=state.chatChannel){return $(`[data-chat-messages="${channel}"]`)}
 function addChat(text,who='user',channel=state.chatChannel,createdAt){
@@ -368,7 +403,7 @@ function attachAgentFeedback(container,runId,ownerId){
 }
 async function chat(text,orderId){
   if(state.chatBusy||!state.memoryReady)return;
-  const version=state.identityVersion,channel=state.chatChannel;state.chatBusy=true;$('#chat-form button').disabled=true;
+  const version=state.identityVersion,channel=state.chatChannel;state.chatBusy=true;$('#chat-form button').disabled=true;syncAgentState(true);
   const userBubble=addChat(text,'user',channel,new Date().toISOString());const ownerId=state.user?.role==='consumer'?state.user.id:null;
   try{
     const r=await api(channel==='shopping'?'/store/agent/chat':'/store/agent/support',{method:'POST',body:JSON.stringify({message:text,region:state.region,language:state.lang,conversation_id:state.conversations[channel]||undefined,order_id:orderId,...(channel==='support'?{email:state.user.email}:{})})});
@@ -380,7 +415,7 @@ async function chat(text,orderId){
     appendBundleQuote(d,r.data.bundle_quote);
     attachAgentFeedback(d,r.data.run_id,ownerId);scrollToChatReply(d,channel);
   }catch(e){if(version===state.identityVersion&&e.name!=='AbortError')addChat(e.status?e.message:'暂时无法连接客服，请稍后再试。','assistant',channel,new Date().toISOString())}
-  finally{if(version===state.identityVersion){state.chatBusy=false;$('#chat-form button').disabled=false}}
+  finally{if(version===state.identityVersion){state.chatBusy=false;$('#chat-form button').disabled=false;syncAgentState()}}
 }
 async function applyAuth(data){
   const next=state.pendingView,nextRoute=state.authReturnHash||'#store';
@@ -400,7 +435,7 @@ function showAuth(mode='login'){
     state.authReturnHash=saved?.hash||(location.hash.startsWith('#auth/')?'#store':location.hash);
     state.pendingView=saved?.pendingView||state.pendingView;
   }
-  $('#modal').classList.add('hidden');$('#modal-content').innerHTML='';$('#guide-drawer').classList.remove('open');
+  $('#modal').classList.add('hidden');$('#modal-content').innerHTML='';setGuideOpen(false);
   switchView('auth');
   $('#auth-view').classList.toggle('auth-registering',register);
   const modeBadge=$('#auth-mode-badge');if(modeBadge)modeBadge.textContent=register?'新成员通行证':'安全登录通道';
@@ -545,7 +580,7 @@ async function renderOrderMap(id){
     if(!target.isConnected)return;
     target.innerHTML='';
     const map=new AMap.Map(target,{zoom:5,center:points[0]});
-    if(points.length>1)new AMap.BezierCurve({path:shipmentCurvePath(points),strokeColor:'#1f7a8c',strokeWeight:5,strokeOpacity:.85,map});
+    if(points.length>1)new AMap.BezierCurve({path:shipmentCurvePath(points),strokeColor:'#6244ae',strokeWeight:5,strokeOpacity:.9,map});
     const markers=[data.origin,...data.checkpoints];
     if(data.destination.location)markers.push({...data.destination,address:`收货地址${data.status==='COMPLETED'?'':'（待送达）'}`});
     markers.filter(point=>point.location).forEach(point=>new AMap.Marker({position:point.location,title:point.address+(point.approximate?'（近似位置）':''),map}));
@@ -643,7 +678,7 @@ async function loadMerchant(){
     $$('[data-ship]').forEach(b=>b.onclick=()=>shipOrder(b.dataset.ship));
     $$('[data-shipment]').forEach(b=>b.onclick=()=>advanceShipment(b.dataset.shipment));
     const max=Math.max(...a.data.regions.map(x=>x.views),1);
-    $('#analytics').innerHTML=a.data.regions.map(x=>`<div class="region-row"><b>${x.region}</b><div><div class="bar"><i style="width:${Math.max(x.views/max*100,4)}%"></i></div><span>${x.views} ${t('次浏览')} · ${x.orders} ${t('单')}</span></div><strong>${x.conversion}%</strong></div>`).join('');
+    $('#analytics').innerHTML=a.data.regions.map(x=>`<div class="region-row" data-region="${x.region}"><b>${x.region}</b><div><div class="bar"><i style="width:${Math.max(x.views/max*100,4)}%"></i></div><span>${x.views} ${t('次浏览')} · ${x.orders} ${t('单')}</span></div><strong>${x.conversion}%</strong></div>`).join('');
     $('#merchant-reviews').innerHTML=reviews.data.length?reviews.data.map(x=>`<div class="merchant-list-row"><div>
       <b data-user-content>★ ${x.score} · ${escapeHtml(x.display_name)}</b><small data-user-content>${x.order_id} · ${x.items.map(item=>escapeHtml(item.product.title)).join('、')}</small>
       <small data-user-content>${escapeHtml(x.content)}</small>${x.reply?`<small class="review-reply">${t('商家回复')}：${escapeHtml(x.reply)}</small>`:''}</div>
@@ -718,13 +753,21 @@ function bind(){
   $('#open-support').onclick=()=>openGuide('support');
   $$('[data-chat-channel]').forEach(button=>button.onclick=()=>openGuide(button.dataset.chatChannel));
   $('#chat-suggestions').onclick=e=>{const button=e.target.closest('button');if(button)chat(button.textContent)};
-  $('#close-guide').onclick=()=>$('#guide-drawer').classList.remove('open');
+  $('#close-guide').onclick=closeGuide;
+  $('#guide-drawer').onkeydown=event=>{if(event.key==='Escape')closeGuide()};
   $('#chat-form').onsubmit=e=>{e.preventDefault();const i=$('#chat-input');if(i.value.trim()){chat(i.value.trim());i.value=''}};
   $('#login-button').onclick=()=>showAuth('login');$('#register-button').onclick=()=>showAuth('register');
   $('#user-avatar').onclick=showAccount;$('#open-listing').onclick=showListing;$('#refresh-merchant').onclick=loadMerchant;
   $('#modal').onclick=e=>{if(e.target.id==='modal')closeProductDetail()};
   window.addEventListener('hashchange',routeAuth);
   window.addEventListener('hashchange',routeProduct);
+  const syncMotion=()=>{
+    document.body.dataset.motion=document.hidden?'paused':'running';
+    if(document.hidden||motionPreference.matches)$('#cart-count').getAnimations().forEach(animation=>animation.cancel());
+  };
+  document.addEventListener('visibilitychange',syncMotion);
+  motionPreference.addEventListener('change',syncMotion);
+  syncMotion();
   selectChatChannel('shopping');
 }
 window.addEventListener('storage',async event=>{if(event.key==='atlas_token'&&event.newValue!==state.token){setIdentity(event.newValue?{token:event.newValue,user:null}:null,false);await restoreAuth();loadProducts()}});

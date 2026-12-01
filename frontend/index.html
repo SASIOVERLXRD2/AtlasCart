@@ -3,17 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#102a43" />
+  <meta name="theme-color" content="#0b0a14" />
   <title>AtlasCart · 智能跨境商城</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body>
+<body data-market="CN" data-view="store" data-agent-state="closed" data-motion="running">
+<div id="nebula-backdrop" aria-hidden="true">
+  <span></span><span></span><span></span><span></span>
+</div>
 <div id="app">
   <header class="topbar">
-    <div class="brand"><span class="brand-mark">A</span><span>AtlasCart</span><small>AGENT COMMERCE</small></div>
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><i data-lucide="sparkles"></i></span><span>AtlasCart</span><small>AGENT COMMERCE</small></div>
     <nav class="main-nav" aria-label="主导航">
       <button class="nav-btn active" data-view="store">发现商品</button>
       <button class="nav-btn consumer-only hidden" data-view="orders">我的订单</button>
@@ -28,37 +31,35 @@
       <div class="auth-stage">
         <div class="auth-story">
           <div class="auth-backdrop" aria-hidden="true">
-            <div class="auth-aurora auth-aurora-a"></div>
-            <div class="auth-aurora auth-aurora-b"></div>
             <div class="auth-grid-overlay"></div>
             <svg class="auth-route-svg" viewBox="0 0 640 540" fill="none" preserveAspectRatio="xMidYMid slice">
-              <ellipse cx="320" cy="290" rx="250" ry="185" stroke="rgba(167,243,208,0.1)" stroke-width="1"/>
-              <ellipse cx="320" cy="290" rx="165" ry="185" stroke="rgba(167,243,208,0.08)" stroke-width="1" stroke-dasharray="4 6"/>
-              <path d="M70 290 C 190 240, 450 240, 570 290" stroke="rgba(167,243,208,0.09)" stroke-width="1"/>
+              <ellipse cx="320" cy="290" rx="250" ry="185" stroke="var(--line)" stroke-width="1"/>
+              <ellipse cx="320" cy="290" rx="165" ry="185" stroke="var(--line)" stroke-width="1" stroke-dasharray="4 6"/>
+              <path d="M70 290 C 190 240, 450 240, 570 290" stroke="var(--line)" stroke-width="1"/>
               <path d="M118 356 Q 225 182 364 214" class="auth-route-arc auth-route-arc-a" stroke="url(#auth-arc-grad-a)" stroke-width="2" stroke-linecap="round"/>
               <path d="M118 356 Q 315 118 532 186" class="auth-route-arc auth-route-arc-b" stroke="url(#auth-arc-grad-b)" stroke-width="2" stroke-linecap="round"/>
               <g class="auth-hub-node" transform="translate(118 356)">
                 <circle r="14" class="auth-hub-pulse"/>
-                <circle r="4.5" fill="#6ee7b7"/>
+                <circle r="4.5" fill="var(--cn)"/>
               </g>
               <g class="auth-hub-node" transform="translate(364 214)">
                 <circle r="12" class="auth-hub-pulse auth-hub-pulse-delay"/>
-                <circle r="4" fill="#fde68a"/>
+                <circle r="4" fill="var(--us)"/>
               </g>
               <g class="auth-hub-node" transform="translate(532 186)">
                 <circle r="13" class="auth-hub-pulse auth-hub-pulse-delay-2"/>
-                <circle r="4.5" fill="#fda4af"/>
+                <circle r="4.5" fill="var(--jp)"/>
               </g>
               <defs>
                 <linearGradient id="auth-arc-grad-a" x1="118" y1="356" x2="364" y2="214" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#34d399" stop-opacity="0.25"/>
-                  <stop offset="50%" stop-color="#a7f3d0" stop-opacity="0.95"/>
-                  <stop offset="100%" stop-color="#fde68a" stop-opacity="0.85"/>
+                  <stop offset="0%" stop-color="var(--cn)" stop-opacity="0.4"/>
+                  <stop offset="50%" stop-color="var(--accent)"/>
+                  <stop offset="100%" stop-color="var(--us)"/>
                 </linearGradient>
                 <linearGradient id="auth-arc-grad-b" x1="118" y1="356" x2="532" y2="186" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#34d399" stop-opacity="0.25"/>
-                  <stop offset="55%" stop-color="#5eead4" stop-opacity="0.9"/>
-                  <stop offset="100%" stop-color="#f47760" stop-opacity="0.9"/>
+                  <stop offset="0%" stop-color="var(--cn)" stop-opacity="0.4"/>
+                  <stop offset="55%" stop-color="var(--rose)"/>
+                  <stop offset="100%" stop-color="var(--jp)"/>
                 </linearGradient>
               </defs>
             </svg>
@@ -75,7 +76,6 @@
             <div class="auth-vitrine" aria-hidden="true">
               <div class="auth-ring auth-ring-outer"></div>
               <div class="auth-ring auth-ring-inner"></div>
-              <div class="auth-spotlight"></div>
             </div>
             <div class="auth-showcase-stage" aria-hidden="true">
               <div class="auth-ribbon" data-auth-lane="0">
@@ -182,12 +182,11 @@
     </section>
     <section id="store-view" class="view active-view">
       <div class="hero">
-        <div class="hero-backdrop" aria-hidden="true"></div>
         <div class="hero-inner">
           <div class="hero-copy">
             <span class="eyebrow"><i class="hero-live-dot"></i><span>ATLAS AGENT COMMERCE · 全球实时汇率与税费直算</span></span>
             <h1>把世界的好物，带进你的日常</h1>
-            <div class="hero-search"><i data-lucide="search" class="hero-search-icon"></i><input id="search-input" placeholder="试试：适合日本短途旅行的轻量背包" /><button id="search-btn">搜索</button></div>
+            <div class="hero-search"><i data-lucide="search" class="hero-search-icon"></i><input id="search-input" aria-label="搜索" placeholder="试试：适合日本短途旅行的轻量背包" /><button id="search-btn">搜索</button></div>
             <div class="quick-tags"><button data-q="旅行">旅行好物</button><button data-q="耳机">降噪耳机</button><button data-q="便携">轻便出行</button><button data-q="咖啡">户外咖啡</button></div>
             <div id="search-history" class="search-history hidden"></div>
           </div>
@@ -264,7 +263,7 @@
       </div>
     </section>
   </main>
-  <div id="guide-drawer" class="drawer"><div class="drawer-head"><div><span class="agent-avatar">✦</span><div><b id="chat-title">Atlas 商品导购</b><small id="chat-subtitle">商品选购与预算建议</small></div></div><button class="close-btn" id="close-guide" aria-label="关闭客服">×</button></div><div class="chat-channels" role="group" aria-label="客服类型"><button data-chat-channel="shopping" aria-pressed="true">商品导购</button><button data-chat-channel="support" aria-pressed="false">售后客服</button></div><div id="chat-messages" data-chat-messages="shopping" class="chat-messages"><div class="chat assistant">你好！告诉我你想买什么、预算多少、准备寄到哪里？</div></div><div id="support-messages" data-chat-messages="support" class="chat-messages hidden"><div class="chat assistant">你好！请提供平台订单号或完整运单号，我可以查询订单、物流与退货退款进度。</div></div><div id="chat-suggestions" class="suggestions"></div><form id="chat-form" class="chat-form"><input id="chat-input" placeholder="描述你的需求…" aria-label="客服消息" autocomplete="off"/><button aria-label="发送消息"><i data-lucide="arrow-up"></i></button></form></div>
+  <div id="guide-drawer" class="drawer" role="complementary" aria-labelledby="chat-title" inert><div class="drawer-head"><div><span class="agent-avatar" aria-hidden="true"><i data-lucide="sparkles"></i></span><div><b id="chat-title">Atlas 商品导购</b><small id="chat-subtitle">商品选购与预算建议</small></div></div><button class="close-btn" id="close-guide" aria-label="关闭客服"><i data-lucide="x"></i></button></div><div class="chat-channels" role="group" aria-label="客服类型"><button data-chat-channel="shopping" aria-pressed="true">商品导购</button><button data-chat-channel="support" aria-pressed="false">售后客服</button></div><div id="chat-messages" data-chat-messages="shopping" class="chat-messages"><div class="chat assistant">你好！告诉我你想买什么、预算多少、准备寄到哪里？</div></div><div id="support-messages" data-chat-messages="support" class="chat-messages hidden"><div class="chat assistant">你好！请提供平台订单号或完整运单号，我可以查询订单、物流与退货退款进度。</div></div><div id="chat-suggestions" class="suggestions"></div><form id="chat-form" class="chat-form"><input id="chat-input" placeholder="描述你的需求…" aria-label="客服消息" autocomplete="off"/><button aria-label="发送消息"><i data-lucide="arrow-up"></i></button></form></div>
   <div id="modal" class="modal hidden"><div class="modal-card" id="modal-content"></div></div>
   <div id="toast" class="toast"></div>
 </div>

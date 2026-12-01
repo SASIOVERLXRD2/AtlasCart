@@ -281,6 +281,7 @@ function localizePage(root=document.body) {
     for(const attribute of ['placeholder','title','aria-label'])if(element.hasAttribute?.(attribute))translate(element,attribute);
 }
 function applyLocale() {
+  document.body.dataset.market=state.region;
   document.documentElement.lang={zh:'zh-CN',en:'en',ja:'ja'}[state.lang];
   document.title=state.view==='auth'?`${t(location.hash==='#auth/register'?'注册':'登录')} · AtlasCart`:`AtlasCart · ${t('跨境好物')}`;
   $('#region-select').value=state.region;

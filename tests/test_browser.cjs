@@ -94,7 +94,6 @@ with tempfile.TemporaryDirectory() as directory:
   raw+=chunk(b'IDAT',zlib.compress((b'\\x00'+bytes(color)*16)*16))+chunk(b'IEND',b'')
   return 'data:image/png;base64,'+base64.b64encode(raw).decode()
  conn=api.db()
- conn.execute('UPDATE products SET images=? WHERE id=1',(json.dumps([png(c) for c in ((36,112,112),(225,156,102),(169,185,202))]),))
  conn.execute("UPDATE products SET title='耐热玻璃杯（旅行便携咖啡滤杯）' WHERE id=6")
  conn.executemany('UPDATE products SET price_cny=? WHERE id=?', [(25602,49),(25603,50),(25604,51)])
  # Synthetic Taobao snapshots exist only in the disposable test database.
@@ -125,8 +124,16 @@ with tempfile.TemporaryDirectory() as directory:
   if i == 0: (media / (name+'.ai.json')).write_text('{"origin":"ai_generated"}')
   images.append(f'http://127.0.0.1:{api_port}/api/v1/media/{name}')
  conn=api.db()
+ photos={1:'backpack.webp',5:'headphones.webp'}
  for product_id in range(1,6):
-  conn.execute('UPDATE products SET images=? WHERE id=?',(json.dumps(images),product_id))
+  gallery=images
+  if product_id in photos:
+   raw=(api.ROOT / 'frontend' / 'assets' / 'auth' / photos[product_id]).read_bytes()
+   name=hashlib.sha256(raw).hexdigest()+'.webp'
+   (media / name).write_bytes(raw)
+   (media / (name+'.ai.json')).write_text('{"origin":"ai_generated"}')
+   gallery=[f'http://127.0.0.1:{api_port}/api/v1/media/{name}',*images[1:]]
+  conn.execute('UPDATE products SET images=? WHERE id=?',(json.dumps(gallery),product_id))
  conn.commit();conn.close()
  api.app.add_middleware(api.CORSMiddleware, allow_origins=[f'http://127.0.0.1:{frontend.server_port}'], allow_methods=['*'], allow_headers=['*'])
  server = uvicorn.Server(uvicorn.Config(api.app, log_level='error'))
@@ -154,12 +161,73 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await page.goto(url);
     await page.waitForFunction(()=>state.products.length===54);
     const visible=async selector=>page.locator(selector).isVisible();
+    const bodyState=name=>page.locator('body').getAttribute(`data-${name}`);
+    async function noPageOverflow(label){
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`${label}: viewport overflows`);
+    }
+    async function headerFits(){
+      assert.equal(await page.locator('.topbar').evaluate(header=>{
+        const boxes=[...header.children].filter(el=>el.getClientRects().length).map(el=>el.getBoundingClientRect());
+        return boxes.every((a,i)=>a.left>=0&&a.right<=innerWidth&&boxes.slice(i+1).every(b=>
+          a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top));
+      }),true,'Top bar groups must fit without overlap');
+    }
     async function screenshot(name){
       if(!process.env.ATLAS_BROWSER_SCREENSHOT_DIR)return;
       mkdirSync(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,{recursive:true});
+      await page.waitForFunction(()=>[...document.getAnimations()].every(animation=>
+        animation.animationName!=='auth-enter'||animation.playState==='finished'));
       // Capture native loops as rendered; cancelling/restoring them changes the lifecycle under test.
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       await page.screenshot({path:path.join(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,name+'.png'),animations:'allow'});
     }
+    const nebula=page.locator('#nebula-backdrop');
+    assert.equal(await bodyState('market'),'CN');
+    assert.equal(await bodyState('view'),'store');
+    assert.equal(await bodyState('agent-state'),'closed');
+    assert.deepEqual(await nebula.evaluate(el=>{
+      const css=getComputedStyle(el);
+      return [css.position,css.pointerEvents,el.children.length,+css.zIndex<+getComputedStyle(document.querySelector('#app')).zIndex];
+    }),['fixed','none',4,true]);
+    await page.waitForFunction(()=>document.querySelectorAll('#nebula-backdrop span').length===4&&
+      [...document.querySelectorAll('#nebula-backdrop span')].every(el=>el.getAnimations().some(item=>item.animationName==='nebula-drift'&&item.playState==='running')));
+    const light=()=>nebula.locator('span').evaluateAll(elements=>elements.map(el=>Number(getComputedStyle(el).opacity)));
+    const cn=await light();assert.ok(cn[0]>cn[2]);
+    // Dispatch the visibility lifecycle deterministically; headless Chrome can keep multiple tabs visible.
+    await page.evaluate(()=>{
+      Object.defineProperty(document,'hidden',{configurable:true,value:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    assert.equal(await bodyState('motion'),'paused');
+    assert.equal(await nebula.locator('span').first().evaluate(el=>getComputedStyle(el).animationPlayState),'paused');
+    await page.evaluate(()=>{delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))});
+    assert.equal(await bodyState('motion'),'running');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    assert.equal(await nebula.locator('span').first().evaluate(el=>getComputedStyle(el).animationName),'none');
+    await page.focus('#open-guide');await page.keyboard.press('Enter');
+    assert.equal(await bodyState('agent-state'),'open');
+    assert.deepEqual(await page.locator('#guide-drawer').evaluate(el=>[el.inert,getComputedStyle(el).transitionDuration]),[false,'0s']);
+    await page.keyboard.press('Escape');
+    assert.equal(await bodyState('agent-state'),'closed');
+    assert.equal(await page.locator('#open-guide').evaluate(el=>document.activeElement===el),true);
+    assert.ok(await page.locator('#guide-drawer').evaluate(el=>el.getBoundingClientRect().left>=innerWidth-1));
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await page.click('[data-carousel-index="0"]');
+    await page.waitForFunction(()=>document.querySelector('.carousel-slide.active img')?.naturalWidth>=400);
+    await headerFits();
+    await screenshot('nebula-store-cn-desktop');
+    await page.setViewportSize({width:390,height:844});
+    await noPageOverflow('CN storefront at 390px');
+    await headerFits();
+    await screenshot('nebula-store-cn-mobile');
+    await page.setViewportSize({width:1280,height:720});
+    await page.fill('#search-input','旅行背包');await page.keyboard.press('Enter');
+    await page.waitForFunction(()=>state.query==='旅行背包'&&state.products.some(product=>product.id===1)&&state.products.length<54);
+    await page.click('[data-layout="list"]');
+    await page.waitForFunction(()=>document.querySelector('#product-grid.list-layout [data-detail="1"] img')?.naturalWidth===420);
+    await screenshot('nebula-store-list-desktop');
+    await page.click('[data-layout="grid"]');await page.click('#clear-filter');
+    await page.waitForFunction(()=>state.products.length===54);
     assert.equal(await visible('#login-button'),true);assert.equal(await visible('#register-button'),true);assert.equal(await visible('#user-avatar'),false);
     assert.equal(await visible('[data-view="merchant"]'),false);
     assert.equal(await visible('[data-view="orders"]'),false);
@@ -167,6 +235,11 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await page.locator('.topbar #region-select').count(),1);
     await page.selectOption('#region-select','US');
     await page.waitForFunction(()=>state.products.length===54&&state.products.every(p=>p.currency==='USD')&&!document.querySelector('#region-select').disabled);
+    assert.equal(await bodyState('market'),'US');
+    await page.waitForFunction(()=>{
+      const layers=document.querySelector('#nebula-backdrop').children;
+      return Number(getComputedStyle(layers[2]).opacity)>.84&&Number(getComputedStyle(layers[0]).opacity)<.18;
+    });
     assert.equal(await page.locator('html').getAttribute('lang'),'en');
     assert.equal(await page.locator('[data-view="orders"]').innerText(),'My orders');
     assert.equal(await page.locator('#search-input').getAttribute('placeholder'),'Try: a lightweight backpack for a short trip to Japan');
@@ -174,17 +247,21 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await screenshot('store-english-desktop');
     await page.evaluate(()=>showProductDetail(1));await page.waitForSelector('.product-description');
     await page.selectOption('#region-select','JP');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+    assert.equal(await bodyState('market'),'JP');
+    await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('#nebula-backdrop span:last-child')).opacity)>.86);
     assert.equal(await page.locator('.product-description').innerText(),(await page.evaluate(()=>api('/store/products/1?region=JP&lang=ja'))).data.description);
     await page.click('#detail-close');await page.selectOption('#region-select','US');
     await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
     assert.equal(await visible('#modal'),false,'A closed dialog must stay closed when changing market');
     await page.click('#register-button');await page.fill('#auth-form [name="email"]','keep-on-language-change@example.com');
+    assert.equal(await bodyState('view'),'auth');
     await page.waitForFunction(()=>document.querySelectorAll('.auth-product-thumb img').length===12&&[...document.querySelectorAll('.auth-product-thumb img')].every(image=>image.complete&&image.naturalWidth>0));
     await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0]?.playState==='running'));
     const lanePositions=()=>page.locator('.auth-ribbon-track .auth-ribbon-set:first-child').evaluateAll(elements=>elements.map(element=>element.getBoundingClientRect().x));
     const initialPositions=await lanePositions();await timeout(300);const movedPositions=await lanePositions();
     assert.ok(movedPositions[0]<initialPositions[0]-2&&movedPositions[1]>initialPositions[1]+2,'Opposing showcase lanes must glide continuously');
     await page.click('#auth-motion-toggle');assert.equal(await page.locator('#auth-motion-toggle').getAttribute('aria-pressed'),'true');
+    assert.equal(await nebula.locator('span').first().evaluate(el=>getComputedStyle(el).animationPlayState),'paused');
     await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations().every(animation=>animation.playState==='paused'&&!animation.pending)));
     const pausedPositions=await lanePositions();await timeout(150);assert.deepEqual(await lanePositions(),pausedPositions);
     const seamlessLoops=await page.locator('.auth-ribbon-track').evaluateAll(async tracks=>{
@@ -232,7 +309,7 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await page.waitForSelector('.carousel-slide.active img');
     assert.equal(await page.locator('.carousel-slide').count(),5);
     assert.equal(new Set(await page.locator('[data-carousel-product]').evaluateAll(items=>items.map(item=>item.dataset.carouselProduct))).size,5);
-    await page.waitForFunction(()=>[...document.querySelectorAll('.carousel-slide img')].every(img=>img.complete&&img.naturalWidth===16));
+    await page.waitForFunction(()=>[...document.querySelectorAll('.carousel-slide img')].every(img=>img.complete&&img.naturalWidth>0));
     await page.click('#carousel-pause');await page.evaluate(()=>selectCarousel(0));
     await page.click('#carousel-next');assert.equal(await page.evaluate(()=>state.carouselIndex),1);
     await page.click('#carousel-prev');assert.equal(await page.evaluate(()=>state.carouselIndex),0);
@@ -273,7 +350,7 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await page.locator('[data-gallery-index]').count(),3);
     assert.equal(await page.locator('#gallery-origin').count(),0);
     assert.equal(await page.locator('[data-detail="1"] .gallery-count').innerText(),'3 张商品图片');
-    await page.waitForFunction(()=>document.querySelector('#gallery-main').naturalWidth===16);
+    await page.waitForFunction(()=>document.querySelector('#gallery-main').naturalWidth===420);
     const firstImage=await page.locator('#gallery-main').getAttribute('src');
     await page.click('#gallery-next');assert.equal(await page.locator('#gallery-position').innerText(),'2 / 3');
     assert.notEqual(await page.locator('#gallery-main').getAttribute('src'),firstImage);
@@ -301,7 +378,7 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
       await page.click('#login-button');await page.fill('#auth-form [name="email"]',email);await page.fill('#auth-form [name="password"]',password);
       assert.equal(new URL(page.url()).hash,'#auth/login');
       assert.equal(await visible('#modal'),false);assert.equal(await visible('#store-view'),false);
-      await screenshot('login-desktop');
+      await screenshot(`login-${page.viewportSize().width<=700?'mobile':'desktop'}`);
       await page.click('#auth-form .primary-btn');
       await page.waitForFunction(({email,role})=>state.user?.email===email&&state.user?.role===role&&state.memoryReady,{email,role});
       await page.waitForFunction(()=>document.querySelector('#modal').classList.contains('hidden'));
@@ -572,6 +649,12 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await chat('商家的私有计划');const merchantCid=await page.evaluate(()=>state.conversations.shopping);assert.notEqual(merchantCid,consumerCid);
     assert.equal((await page.locator('#chat-messages').innerText()).includes('消费者'),false);
     await page.click('[data-view="merchant"]');await page.waitForSelector('#merchant-kpis .kpi');
+    assert.equal(await bodyState('view'),'merchant');
+    assert.equal(await page.locator('#merchant-kpis .kpi').count(),5);
+    assert.equal(await page.locator('#analytics .region-row').count(),3);
+    assert.equal(await nebula.locator('span').first().evaluate(el=>getComputedStyle(el).animationName),'none');
+    await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('#nebula-backdrop')).opacity)<.4);
+    await screenshot('nebula-merchant-overview-desktop');
     assert.equal(await page.locator('[data-merchant-nav]').count(),8);
     for(const name of ['products','orders','reviews','returns','agents','listing','overview']){
       await page.click(`[data-merchant-nav="${name}"]`);
@@ -579,7 +662,27 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
       assert.equal(await visible(`[data-merchant-page="${name}"]`),true);
       assert.equal(await page.locator('[data-merchant-page]:visible').count(),1);
       assert.equal(await page.locator(`[data-merchant-nav="${name}"]`).getAttribute('aria-current'),'page');
+      if(name!=='overview')await screenshot(`nebula-merchant-${name}-desktop`);
     }
+    await page.setViewportSize({width:390,height:844});
+    for(const [region,width] of [['CN',390],['US',390],['JP',320]]){
+      await page.setViewportSize({width,height:844});
+      await page.selectOption('#region-select',region);
+      await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+      await headerFits();
+      for(const name of ['products','data','orders','reviews','returns','agents','listing','overview']){
+        await page.click(`[data-merchant-nav="${name}"]`);
+        await page.waitForFunction(name=>state.merchantPage===name,name);
+        await noPageOverflow(`${region} ${name} at ${width}px`);
+        assert.ok(await page.locator('.workbench-shell').evaluate(shell=>{
+          const [nav,content]=[...shell.children].map(el=>el.getBoundingClientRect());
+          return Math.abs(content.top-nav.bottom)<1;
+        }),`${region} ${name}: content must start immediately after mobile navigation`);
+        if(region==='CN')await screenshot(`nebula-merchant-${name}-mobile`);
+      }
+    }
+    await page.setViewportSize({width:1280,height:720});
+    await page.selectOption('#region-select','CN');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
     await page.click('[data-merchant-nav="data"]');
     await page.waitForSelector('#product-data-chart canvas');
     assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].type),'bar');
@@ -587,18 +690,42 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     const categoryRow=page.locator('#product-data-summary tr').first();
     await categoryRow.hover();await page.waitForSelector('#product-data-summary tr.highlighted');
     assert.equal(await categoryRow.evaluate(row=>row.classList.contains('highlighted')),true);
-    assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].emphasis.itemStyle.color),'#106b59');
+    assert.ok(await page.evaluate(()=>productDataChart.getOption().series[0].emphasis.itemStyle.borderWidth>=2));
     await screenshot('category-highlight-desktop');await page.mouse.move(1,1);
+    await page.keyboard.press('Tab');
+    await categoryRow.focus();await page.waitForSelector('#product-data-summary tr.highlighted');
+    assert.equal(await categoryRow.evaluate(row=>getComputedStyle(row).outlineStyle),'solid');
+    await categoryRow.blur();
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.waitForFunction(()=>!productDataChart.getOption().animation);
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await page.waitForFunction(()=>productDataChart.getOption().animation);
     for(const [mode,type] of [['bar','bar'],['donut','pie']]){
       await page.click(`[data-chart-view="${mode}"]`);
       await page.waitForFunction(type=>productDataChart.getOption().series[0].type===type,type);
+      await page.evaluate(()=>scrollTo({top:0,behavior:'instant'}));
       await timeout(450);
       assert.equal(await page.evaluate(()=>{
         const canvas=document.querySelector('#product-data-chart canvas'),data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
         let painted=0;for(let i=3;i<data.length;i+=4)if(data[i]>0)painted++;return painted>1000;
       }),true);
+      const [x,y]=await page.evaluate(mode=>{
+        const chart=document.querySelector('#product-data-chart'),rect=chart.getBoundingClientRect();
+        const option=productDataChart.getOption();
+        const point=mode==='bar'?
+          productDataChart.convertToPixel({gridIndex:0},[option.series[0].data[0].value/2,option.yAxis[0].data[0]]):
+          [rect.width*.5+9,rect.height*.16];
+        return [rect.left+point[0],rect.top+point[1]];
+      },mode);
+      await page.mouse.move(x,y);await page.waitForSelector('#product-data-summary tr.highlighted',{state:'attached'});
+      assert.equal(await categoryRow.evaluate(row=>row.classList.contains('highlighted')),true);
+      await page.mouse.move(1,1);
+      await page.waitForFunction(()=>!document.querySelector('#product-data-summary tr.highlighted'));
+      await timeout(160);
       await screenshot(`merchant-${mode}-desktop`);
-      await page.setViewportSize({width:390,height:844});await timeout(450);await screenshot(`merchant-${mode}-mobile`);
+      await page.setViewportSize({width:390,height:844});
+      await page.waitForFunction(()=>productDataChart.getWidth()===document.querySelector('#product-data-chart').clientWidth);
+      await timeout(350);await screenshot(`merchant-${mode}-mobile`);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
       await page.setViewportSize({width:1280,height:720});
     }
@@ -747,7 +874,10 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     // New uploads, draft review and token details use the same real browser/API path.
     await page.click('[data-merchant-nav="products"]');await page.click('#catalog-add');
     const gallery=await page.evaluate(()=>state.merchantProducts.find(p=>p.id===1).images);
-    const uploads=await Promise.all(gallery.map(async (image,index)=>({name:`view-${index}.png`,mimeType:'image/png',buffer:Buffer.from(await (await fetch(image)).arrayBuffer())})));
+    const uploads=await Promise.all(gallery.map(async (image,index)=>{
+      const response=await fetch(image);
+      return {name:`view-${index}${path.extname(new URL(image).pathname)}`,mimeType:response.headers.get('content-type'),buffer:Buffer.from(await response.arrayBuffer())};
+    }));
     await page.setInputFiles('#catalog-form [name="image_files"]',[uploads[0]]);
     async function dropImages(form,items){
       await page.locator(`${form} .image-dropzone`).evaluate((zone,items)=>{
@@ -932,15 +1062,26 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     }
     await page.click('#open-support');
     await checkChatTimes('support');
-    await page.route('**/store/agent/support',route=>route.abort('failed'));
+    let failSupport;
+    await page.route('**/store/agent/support',async route=>{await new Promise(resolve=>failSupport=resolve);await route.abort('failed')});
     const beforeError=await page.evaluate(()=>Date.now());
     await page.fill('#chat-input','返金状況を確認');await page.click('#chat-form button');
+    assert.equal(await bodyState('agent-state'),'thinking');
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.drawer-head'),'::after').animationDuration==='1.35s');
+    await drawerSettled();await screenshot('nebula-support-thinking-mobile');
+    await page.click('[data-chat-channel="shopping"]');assert.equal(await bodyState('agent-state'),'open');
+    await page.click('[data-chat-channel="support"]');assert.equal(await bodyState('agent-state'),'open');
+    failSupport();
     await page.waitForFunction(()=>!state.chatBusy);
+    assert.equal(await bodyState('agent-state'),'open');
     await checkChatTimes('support');
     const localError=page.locator('#support-messages .assistant').last();
     assert.match(await localError.innerText(),/接続できません/);
     assert.ok(Date.parse(await localError.locator('time').getAttribute('datetime'))>=beforeError);
     await drawerSettled();await screenshot('chat-support-error-mobile');
+    await page.click('#close-guide');
+    assert.equal(await bodyState('agent-state'),'closed');
+    assert.equal(await page.locator('#guide-drawer').evaluate(el=>el.inert),true);
     assert.deepEqual(errors,[]);
     console.log('Browser regression passed: open-budget recommendations with and without glass history, linked guide recommendations outside search results, history links after reload, product deep links in a new tab and after refresh, unavailable product notice, standalone auth routes and refresh, CAPTCHA, 2-second autoplay and pointer-following drag without accidental clicks, isolated guide/support sessions and reload, exact owned tracking lookup, delivered map endpoint and Bezier controls, eight workbench routes, chart pixels, gallery, comparison, private search, roles, cart/order, favorites, review/reply, stale responses, cross-tab identity, revoked sessions and mobile layout.');
   }finally{if(browser)await browser.close();child.kill('SIGTERM')}

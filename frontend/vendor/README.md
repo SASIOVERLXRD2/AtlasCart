@@ -28,6 +28,16 @@ suppression remain upstream code. Version pinning avoids runtime CDN changes,
 and the library does not send account or product data to an external service.
 This is an adaptation review, not a full upstream security audit.
 
+Nebula UI keeps both existing pins. Embla's [options](https://www.embla-carousel.com/docs/api/options)
+and [methods](https://www.embla-carousel.com/docs/api/methods) cover pointer-driven
+slides and immediate navigation when reduced motion is requested. The [chart size
+guide](https://echarts.apache.org/handbook/en/concepts/chart-size/) and [API](https://echarts.apache.org/en/api.html)
+cover measurable containers, resize and chart actions. ECharts stays on the
+[Apache-licensed 5.6.0 source](https://github.com/apache/echarts/tree/5.6.0),
+with local rich-text tooltips and Canvas rendering; no new library, CDN, or chart
+implementation is needed. Later upstream tags do not require changing a runtime
+dependency for the visual redesign.
+
 Source: https://github.com/davidjerleke/embla-carousel/tree/v8.6.0
 Distribution: https://unpkg.com/embla-carousel@8.6.0/embla-carousel.umd.js
 SHA-256: `f05b5dbfe37d79b636b9db74ad04ed5e99b4bce369d781b0fb38b0b2ac619e66`.
