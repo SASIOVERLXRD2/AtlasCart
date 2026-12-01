@@ -141,6 +141,14 @@ with tempfile.TemporaryDirectory() as directory:
  server.run(sockets=[sock])
 `;
 const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
+function contrastRatio(first, second) {
+  const luminance = color => color.match(/[\d.]+/g).slice(0,3).map(value=>{
+    const c=Number(value)/255;
+    return c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4;
+  }).reduce((sum,c,i)=>sum+c*[0.2126,0.7152,0.0722][i],0);
+  const [light,dark]=[luminance(first),luminance(second)].sort((a,b)=>b-a);
+  return (light+0.05)/(dark+0.05);
+}
 (async()=>{
   const child=spawn(python,['-u','-c',pythonServer],{cwd:root,stdio:['ignore','pipe','pipe']});
   let browser;
@@ -180,6 +188,38 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
       // Capture native loops as rendered; cancelling/restoring them changes the lifecycle under test.
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       await page.screenshot({path:path.join(process.env.ATLAS_BROWSER_SCREENSHOT_DIR,name+'.png'),animations:'allow'});
+    }
+    async function checkAuthSlider(mode,reduced=false){
+      const selector=`#auth-${mode}-tab`;
+      assert.equal(await page.locator(selector).getAttribute('aria-pressed'),'true');
+      assert.equal(await page.locator('.auth-tabs button[aria-pressed="true"]').count(),1);
+      await page.waitForFunction(selector=>{
+        const tabs=document.querySelector('.auth-tabs'),slider=getComputedStyle(tabs,'::before');
+        const offset=slider.transform==='none'?0:new DOMMatrix(slider.transform).m41;
+        const start=tabs.getBoundingClientRect().left+tabs.clientLeft+parseFloat(slider.left)+offset;
+        const button=document.querySelector(selector).getBoundingClientRect();
+        return Math.abs(start-button.left)<2&&Math.abs(start+parseFloat(slider.width)-button.right)<2;
+      },selector);
+      const [fill,border,track,animation]=await page.locator('.auth-tabs').evaluate(tabs=>{
+        const slider=getComputedStyle(tabs,'::before');
+        return [slider.backgroundColor,slider.borderLeftColor,getComputedStyle(tabs).backgroundColor,slider.animationName];
+      });
+      assert.notEqual(fill,track,'The active slider must have its own fill');
+      assert.ok(contrastRatio(border,track)>=3,'The slider outline must be legible against the track');
+      assert.equal(animation,reduced?'none':`auth-tab-${mode}`);
+    }
+    async function authBrandFits(){
+      await noPageOverflow('Auth brand');
+      const bounds=await page.locator('.auth-story h1').evaluate(heading=>{
+        const range=document.createRange();range.selectNodeContents(heading);
+        const text=range.getBoundingClientRect(),box=heading.getBoundingClientRect();
+        const art=heading.closest('.auth-story').querySelector('.auth-showcase-stage').getBoundingClientRect();
+        return {brand:heading.textContent,text:[text.left,text.right,text.bottom],box:[box.left,box.right],art:[art.left,art.top]};
+      });
+      const {brand,text:[left,right,bottom],box,art}=bounds;
+      assert.equal(brand,'AtlasCart');
+      assert.ok(right>left&&left>=box[0]&&right<=box[1]&&(right<=art[0]||bottom<=art[1]),
+        `AtlasCart must fit without overlapping the product strip: ${JSON.stringify(bounds)}`);
     }
     const nebula=page.locator('#nebula-backdrop');
     assert.equal(await bodyState('market'),'CN');
@@ -245,6 +285,18 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await page.locator('#search-input').getAttribute('placeholder'),'Try: a lightweight backpack for a short trip to Japan');
     assert.equal(await page.locator('#product-grid .product-info p').first().innerText(),await page.evaluate(()=>state.products[0].description_translations.en));
     await screenshot('store-english-desktop');
+    await page.selectOption('#sort-select','personalized');
+    const reason=page.locator('#product-grid .product-info > small').first();
+    assert.match(await reason.innerText(),/Highly rated and available for your destination/);
+    const [reasonColor,accentColor,surface]=await reason.evaluate(node=>[
+      getComputedStyle(node).color,getComputedStyle(document.querySelector('#store-view .section-kicker')).color,
+      getComputedStyle(document.querySelector('#store-view .view-toggle')).backgroundColor
+    ]);
+    assert.equal(reasonColor,accentColor);
+    assert.ok(contrastRatio(reasonColor,surface)>=4.5,'Recommendation text must contrast with the dark surface');
+    await reason.scrollIntoViewIfNeeded();await screenshot('review-recommendation-reason');
+    await page.selectOption('#sort-select','featured');
+    await page.waitForFunction(()=>state.products.length===54);await page.evaluate(()=>scrollTo(0,0));
     await page.evaluate(()=>showProductDetail(1));await page.waitForSelector('.product-description');
     await page.selectOption('#region-select','JP');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
     assert.equal(await bodyState('market'),'JP');
@@ -253,7 +305,13 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await page.click('#detail-close');await page.selectOption('#region-select','US');
     await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
     assert.equal(await visible('#modal'),false,'A closed dialog must stay closed when changing market');
-    await page.click('#register-button');await page.fill('#auth-form [name="email"]','keep-on-language-change@example.com');
+    await page.click('#login-button');
+    await checkAuthSlider('login');await authBrandFits();await screenshot('review-auth-login-slider');
+    await page.locator('#auth-register-tab').press('Enter');
+    await checkAuthSlider('register');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'auth-register-tab');
+    await screenshot('review-auth-register-slider');
+    await page.fill('#auth-form [name="email"]','keep-on-language-change@example.com');
     assert.equal(await bodyState('view'),'auth');
     await page.waitForFunction(()=>document.querySelectorAll('.auth-product-thumb img').length===12&&[...document.querySelectorAll('.auth-product-thumb img')].every(image=>image.complete&&image.naturalWidth>0));
     await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0]?.playState==='running'));
@@ -280,6 +338,7 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.ok(seamlessLoops.every(Boolean),'Showcase ribbon wrap-around must align seamlessly with zero jump');
     await page.emulateMedia({reducedMotion:'reduce'});
     await page.waitForFunction(()=>document.querySelector('#auth-motion-toggle').disabled);
+    await checkAuthSlider('register',true);
     assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations()[0].playState==='paused')),true);
     await page.emulateMedia({reducedMotion:'no-preference'});
     await page.waitForFunction(()=>!document.querySelector('#auth-motion-toggle').disabled);
@@ -294,13 +353,17 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     await page.waitForFunction(()=>state.lang==='ja'&&!document.querySelector('#region-select').disabled);
     assert.equal(await page.locator('#auth-content h2').innerText(),'アカウントを作成');
     assert.equal(await page.inputValue('#auth-form [name="email"]'),'keep-on-language-change@example.com');
-    await page.setViewportSize({width:390,height:844});await screenshot('auth-japanese-mobile');
-    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-    await page.setViewportSize({width:320,height:760});await screenshot('auth-japanese-320');
-    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.setViewportSize({width:390,height:844});await authBrandFits();await screenshot('auth-japanese-mobile');
+    await page.setViewportSize({width:320,height:760});await authBrandFits();await screenshot('auth-japanese-320');
     assert.equal(await page.locator('.auth-showcase-stage').evaluate(stage=>{const box=stage.getBoundingClientRect(),story=stage.closest('.auth-story').getBoundingClientRect();return box.left>=story.left-1&&box.right<=story.right+1&&box.bottom<=story.bottom+1}),true);
     assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations().length===1)),true,'Resizing must retain exactly one animation per showcase lane');
     assert.equal(await page.locator('#auth-form input:not([type="hidden"])').evaluateAll(inputs=>inputs.every(input=>{const box=input.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth})),true);
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.locator('#auth-login-tab').press('Space');
+    await checkAuthSlider('login',true);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'auth-login-tab');
+    await authBrandFits();await screenshot('review-auth-japanese-login-320');
+    await page.emulateMedia({reducedMotion:'no-preference'});
     await page.selectOption('#region-select','CN');
     await page.waitForFunction(()=>state.lang==='zh'&&!document.querySelector('#region-select').disabled);
     await page.click('#auth-cancel');await page.setViewportSize({width:1280,height:720});
@@ -598,7 +661,21 @@ const timeout = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.ok((await chat('改买降噪耳机')).some(text=>/耳机/.test(text)));
     await chat('消费者A的私有预算');const consumerCid=await page.evaluate(()=>state.conversations.shopping);
     await page.click('[data-favorite="1"]');await page.waitForFunction(()=>state.favorites.length===1);
-    await page.click('[data-view="favorites"]');await page.waitForSelector('#favorites-list .product-card');assert.equal(await page.locator('#favorites-list .product-card').count(),1);
+    const missingImage=page.locator('#product-grid [data-detail="54"] .product-placeholder');
+    const catalogPlaceholder=await missingImage.evaluate(node=>[node.textContent,getComputedStyle(node).color]);
+    await page.click('[data-favorite="54"]');await page.waitForFunction(()=>state.favorites.length===2);
+    await page.click('[data-view="favorites"]');await page.waitForSelector('#favorites-list .product-card');
+    assert.equal(await page.locator('#favorites-list .product-card').count(),2);
+    const favoritePlaceholder=page.locator('#favorites-list .product-placeholder');
+    await favoritePlaceholder.waitFor({state:'visible'});
+    const [glyph,glyphColor,imageWell]=await favoritePlaceholder.evaluate(node=>[
+      node.textContent,getComputedStyle(node).color,getComputedStyle(node.parentElement).backgroundColor
+    ]);
+    assert.deepEqual([glyph,glyphColor],catalogPlaceholder);
+    assert.ok(contrastRatio(glyphColor,imageWell)>=4.5,'The image-free favorite must have a contrasting placeholder');
+    await page.waitForFunction(()=>document.querySelector('#favorites-list .product-image img')?.naturalWidth===420);
+    await page.evaluate(()=>scrollTo({top:0,behavior:'instant'}));await screenshot('review-favorites-missing-image');
+    await page.click('[data-fav-remove="54"]');await page.waitForFunction(()=>state.favorites.length===1);
     await page.click('#favorites-view [data-view="store"]');await page.click('[data-add="1"]');await page.click('#open-cart');await page.click('#checkout-cart');
     await page.fill('#checkout-form [name="address"]','江西省赣州市南康区东山镇');await page.click('#checkout-form .primary-btn');
     await page.waitForSelector('#orders-list .order-card');const orderId=await page.locator('#orders-list h3').first().innerText();
