@@ -4,7 +4,7 @@ async function loadCategoryOptions(){
     const result=await api('/catalog/categories');
     CATEGORY_OPTIONS=result.data.flatMap(group=>[group.name,...group.subcategories.map(item=>item.value)]);
     const group=$('.filter-group');
-    group.innerHTML='<span>商品分类</span><label><input type="radio" name="category" value="" checked> 全部商品</label>'+result.data.map(item=>`<label><input type="radio" name="category" value="${escapeHtml(item.name)}"> ${escapeHtml(item.name)}</label>`).join('');
+    group.innerHTML='<label><input type="radio" name="category" value="" checked> 全部商品</label>'+result.data.map(item=>`<label><input type="radio" name="category" value="${escapeHtml(item.name)}"> ${escapeHtml(item.name)}</label>`).join('');
     $$('input[name="category"]',group).forEach(input=>input.onchange=loadProducts);
   }catch(error){/* keep the offline fallback */}
 }
@@ -21,12 +21,10 @@ function catalogStatus(status) {
 
 function renderCatalog(items = []) {
   const count = items.length;
-  const summary = $('#catalog-summary');
-  if (summary) summary.textContent = `当前显示 ${count} 件 · 编辑前请确认版本号`;
   const body = $('#catalog-body');
   if (!body) return;
   body.innerHTML = count ? items.map(p => `<tr>
-    <td><b>${escapeHtml(p.title)}</b><small>${escapeHtml(p.category)} · v${p.version}</small></td>
+    <td><div class="catalog-product">${productImage({image:p.images[0],title:p.title,category:p.category})}<div><b>${escapeHtml(p.title)}</b><small>${escapeHtml(p.category)} · v${p.version}</small></div></div></td>
     <td>${p.favorite_users||0} 人</td><td>${catalogStatus(p.status)}</td><td>${money(p.price_cny, 'CNY')}</td>
     <td><strong class="${p.low_stock ? 'stock-warn' : ''}">${p.stock}</strong></td>
     <td class="catalog-actions">

@@ -1,4 +1,4 @@
-const FRONTEND_BUILD = '2026-12-01-nebula';
+const FRONTEND_BUILD = '2026-12-05-ojo';
 const API = 'http://127.0.0.1:8188/api/v1';
 const state = { region:'CN', lang:'zh', products:[], favorites:[], cart:[], selectedCartIds:[], checkoutItems:[], searchHistory:[], listingDrafts:[], query:'', view:'store', layout:'grid', token:localStorage.getItem('atlas_token')||'', user:null, pendingView:'', productRequest:0, merchantRequest:0, conversations:{shopping:'',support:''}, chatChannel:'shopping', identityVersion:0, chatBusy:false, memoryReady:true };
 const $ = (s, root=document) => root.querySelector(s);
@@ -41,6 +41,7 @@ function resetPrivateState(){
   state.catalogProducts=[];clearTimeout(window.catalogSearchTimer);
   clearMerchantData();
   ['orders-list','favorites-list','merchant-kpis','merchant-orders','merchant-reviews','merchant-returns','agent-runs','agent-metrics','analytics','catalog-body','catalog-counts','listing-result'].forEach(id=>{const el=$(`#${id}`);if(el)el.innerHTML=''});
+  $('#favorite-count').textContent='0';
   $('#chat-messages').innerHTML='';addChat('你好！告诉我你想买什么、预算多少、准备寄到哪里？','assistant');
   $('#support-messages').innerHTML='';addChat('你好！请提供平台订单号或完整运单号，我可以查询订单、物流与退货退款进度。','assistant','support');
   selectChatChannel('shopping');
@@ -105,6 +106,7 @@ async function changeMarket(region){
   state.region=region;state.lang={CN:'zh',US:'en',JP:'ja'}[region];
   localStorage.setItem('atlas_region',region);applyLocale();syncAgentState();
   const select=$('#region-select');select.disabled=true;
+  $$('[data-market-option]').forEach(button=>button.disabled=true);
   const modalOpen=!$('#modal').classList.contains('hidden'),chatDraft=$('#chat-input').value;
   const checkout=modalOpen?$('#checkout-form'):null,values=checkout?Object.fromEntries(new FormData(checkout)):null;
   const draftValues=$$('[data-draft-copy]').map(form=>({id:form.dataset.draftCopy,fields:Object.fromEntries(new FormData(form))}));
@@ -132,7 +134,7 @@ async function changeMarket(region){
     }
     selectChatChannel(state.chatChannel);
     $('#chat-input').value=chatDraft;
-  }catch(error){toast(error.message)}finally{select.disabled=false}
+  }catch(error){toast(error.message)}finally{select.disabled=false;$$('[data-market-option]').forEach(button=>button.disabled=false)}
 }
 function switchView(view){
   if((view==='orders'||view==='favorites'||view==='merchant')&&!state.user){state.pendingView=view;showAuth();return}
@@ -140,12 +142,25 @@ function switchView(view){
   if((view==='orders'||view==='favorites')&&state.user.role!=='consumer'){toast('当前账号只能查看商家后台');return}
   state.view=view;document.body.dataset.view=view;document.body.classList.toggle('auth-screen',view==='auth');syncAgentState();
   $$('.view').forEach(x=>x.classList.toggle('active-view',x.id===`${view}-view`));
-  $$('.nav-btn').forEach(x=>x.classList.toggle('active',x.dataset.view===view));
+  $$('.nav-btn').forEach(x=>{
+    x.classList.toggle('active',x.dataset.view===view);
+    if(x.dataset.view===view)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');
+  });
   if(view==='orders')loadOrders();
   if(view==='favorites')loadFavorites();
   if(view==='merchant'){setMerchantPage(location.hash.startsWith('#merchant/')?location.hash.split('/')[1]:'overview');loadMerchant()}
   else if(view!=='auth'&&location.hash.startsWith('#merchant/'))history.replaceState(null,'',`#${view}`);
-  scheduleCarousel();window.scrollTo({top:0,behavior:motionPreference.matches?'instant':'smooth'});
+  scheduleCarousel();window.scrollTo({top:0,behavior:'instant'});
+}
+function navigateConsumer(view){
+  if(view==='store'||state.user?.role==='consumer'){
+    if(location.hash!==`#${view}`)history.pushState(null,'',`#${view}`);
+  }
+  switchView(view);
+}
+function routeConsumer(){
+  const view=location.hash.slice(1);
+  if(['store','orders','favorites'].includes(view)&&state.view!==view)switchView(view);
 }
 function renderSearchHistory(){
   const box=$('#search-history');if(!box)return;
@@ -159,12 +174,49 @@ async function loadSearchHistory(){
   const request=state.searchHistoryRequest=(state.searchHistoryRequest||0)+1;
   try{const result=await api('/store/search-history');if(request!==state.searchHistoryRequest)return;state.searchHistory=result.data;renderSearchHistory()}catch(error){if(error.name!=='AbortError')toast(error.message)}
 }
-function renderProducts(){const wrap=$('#product-grid');wrap.classList.toggle('list-layout',state.layout==='list');$('#product-count').textContent=state.products.length;$('#empty-state').classList.toggle('hidden',state.products.length>0);wrap.innerHTML=state.products.map(p=>`<article class="product-card" data-detail="${p.id}"><div class="product-image"><span class="tag">${escapeHtml(p.tags[0]||'精选')}</span><button class="heart ${state.user?.role==='merchant'?'hidden':''} ${state.favorites.some(x=>x.id===p.id)?'selected':''}" data-favorite="${p.id}" title="收藏">${state.favorites.some(x=>x.id===p.id)?'♥':'♡'}</button>${p.image?`<img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.title)}" loading="lazy">`:`<div class="product-placeholder">${iconFor(p)}</div>`}${p.images?.length>1?`<div class="gallery-count">${p.images.length} 张商品图片</div>`:''}</div><div class="product-info"><h3>${escapeHtml(p.title)}</h3><p>${escapeHtml(p.description)}</p>${p.recommendation_reason?`<small style="display:block;color:var(--accent);margin-top:7px">✦ ${p.recommendation_reason}</small>`:``}<div class="meta-row"><span class="price">${money(p.price,p.currency)} <small>${p.currency}</small></span><span class="rating">★ ${p.rating}</span></div><div class="meta-row"><span class="delivery">${p.stock>0?'有库存':'补货中'}</span><span style="font-size:10px;color:var(--muted)">预计 5–8 天</span></div><div class="card-actions"><button class="add ${state.user?.role==='merchant'?'hidden':''}" data-add="${p.id}">加入购物车</button><button class="compare" data-compare="${p.id}">对比</button></div></div></article>`).join('');$$('[data-add]').forEach(b=>b.onclick=e=>{e.stopPropagation();addCart(Number(b.dataset.add))});$$('[data-favorite]').forEach(b=>b.onclick=e=>{e.stopPropagation();toggleFavorite(Number(b.dataset.favorite))});$$('[data-detail]').forEach(c=>c.onclick=e=>{if(!e.target.closest('button'))showProductDetail(Number(c.dataset.detail))});$$('[data-compare]').forEach(b=>b.onclick=e=>{e.stopPropagation();showCompare(Number(b.dataset.compare))});}
+function renderProducts(){
+  const wrap=$('#product-grid'), merchant=state.user?.role==='merchant';
+  const products=$('#in-stock-only').checked?state.products.filter(p=>p.stock>0):state.products;
+  wrap.classList.toggle('list-layout',state.layout==='list');
+  $('#product-count').textContent=products.length;
+  $('#empty-state').classList.toggle('hidden',products.length>0);
+  wrap.innerHTML=products.map(p=>{
+    const saved=state.favorites.some(item=>item.id===p.id),label=saved?'取消收藏':'收藏';
+    return `<article class="product-card" data-detail="${p.id}"><div class="product-image">
+      <span class="tag">${escapeHtml(p.tags[0]||'精选')}</span>${productImage(p)}
+      ${merchant?'':`<button class="heart ${saved?'selected':''}" data-favorite="${p.id}" aria-label="${label}" title="${label}" aria-pressed="${saved}"><i data-lucide="heart"></i></button>`}
+      ${p.images?.length>1?`<div class="gallery-count">${p.images.length} 张商品图片</div>`:''}</div>
+      <div class="product-info"><h3><button class="product-title" data-open-product="${p.id}">${escapeHtml(p.title)}</button></h3><p>${escapeHtml(p.description)}</p>
+      ${p.recommendation_reason?`<small class="recommendation-reason">✦ ${escapeHtml(p.recommendation_reason)}</small>`:''}
+      <div class="meta-row"><span class="delivery">${p.stock>0?'有库存':'补货中'}</span><span class="rating">★ ${p.rating}</span></div>
+      <div class="meta-row"><span class="price">${money(p.price,p.currency)} <small>${p.currency}</small></span><button class="compare" data-compare="${p.id}"><i data-lucide="scale"></i>对比</button></div>
+      <div class="card-actions ${merchant?'hidden':''}"><button class="add" data-add="${p.id}" ${p.stock?'':'disabled'}><i data-lucide="shopping-cart"></i>加入购物车</button></div></div></article>`;
+  }).join('');
+  $$('[data-add]',wrap).forEach(b=>b.onclick=()=>addCart(Number(b.dataset.add)));
+  $$('[data-favorite]',wrap).forEach(b=>b.onclick=()=>toggleFavorite(Number(b.dataset.favorite)));
+  $$('[data-open-product]',wrap).forEach(b=>b.onclick=()=>showProductDetail(Number(b.dataset.openProduct)));
+  $$('[data-detail]',wrap).forEach(card=>card.onclick=e=>{if(!e.target.closest('button'))showProductDetail(Number(card.dataset.detail))});
+  $$('[data-compare]',wrap).forEach(b=>b.onclick=()=>showCompare(Number(b.dataset.compare)));
+  lucide.createIcons();
+}
+function productImage(p){
+  return p.image?`<img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.title)}" loading="lazy">`:`<div class="product-placeholder">${iconFor(p)}</div>`;
+}
 async function toggleFavorite(id){
   if(!state.user){showAuth();return}
   if(state.user.role!=='consumer'){toast('商家账号不能收藏商品');return}
   const exists=state.favorites.some(x=>x.id===id),version=state.identityVersion;
-  try{await api(`/store/favorites/${id}?region=${state.region}`,{method:exists?'DELETE':'PUT'});await loadFavorites(state.view==='favorites');if(version!==state.identityVersion)return;renderProducts();toast(exists?'已取消收藏':'已加入收藏')}
+  const trigger=document.activeElement, focused=Number(trigger.dataset.favRemove||trigger.dataset.favorite)===id;
+  const position=state.favorites.findIndex(p=>p.id===id);
+  try{
+    await api(`/store/favorites/${id}?region=${state.region}`,{method:exists?'DELETE':'PUT'});
+    await loadFavorites(state.view==='favorites');if(version!==state.identityVersion)return;
+    if(focused&&document.activeElement===document.body){
+      const next=$$('[data-fav-remove]')[Math.min(position,state.favorites.length-1)];
+      (state.view==='favorites'?next||$('#favorites-list [data-view="store"]'):$(`[data-favorite="${id}"]`))?.focus();
+    }
+    toast(exists?'已取消收藏':'已加入收藏');
+  }
   catch(e){toast(e.message)}
 }
 async function loadFavorites(render=true){
@@ -173,13 +225,16 @@ async function loadFavorites(render=true){
     state.favorites=(await api(`/store/favorites?region=${state.region}&lang=${state.lang}`)).data;
     renderProducts();if(!render)return;
     const box=$('#favorites-list');
+    $('#favorite-count').textContent=state.favorites.length;
     box.innerHTML=state.favorites.length?state.favorites.map(p=>`<article class="product-card">
-      <div class="product-image">${p.image?`<img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.title)}">`:`<div class="product-placeholder">${iconFor(p)}</div>`}</div>
-      <div class="product-info"><h3>${escapeHtml(p.title)}</h3><p>${escapeHtml(p.description)}</p>
-      <div class="meta-row"><span class="price">${money(p.price,p.currency)}</span><span>${p.status==='ACTIVE'?(p.stock?'有库存':'补货中'):'已下架'}</span></div>
-      <div class="card-actions"><button class="add" data-fav-add="${p.id}" ${p.status!=='ACTIVE'||!p.stock?'disabled':''}>加入购物车</button><button class="compare" data-fav-remove="${p.id}">取消收藏</button></div></div></article>`).join(''):'<div class="empty-state">还没有收藏商品。</div>';
+      <div class="product-image">${productImage(p)}<button class="heart selected" data-fav-remove="${p.id}" aria-label="取消收藏" title="取消收藏"><i data-lucide="heart"></i></button></div>
+      <div class="product-info"><h3>${escapeHtml(p.title)}</h3>
+      <div class="meta-row"><span class="price">${money(p.price,p.currency)}</span><span class="delivery">${p.status==='ACTIVE'?(p.stock?'有库存':'补货中'):'已下架'}</span></div>
+      <div class="card-actions"><button class="add" data-fav-add="${p.id}" ${p.status!=='ACTIVE'||!p.stock?'disabled':''}><i data-lucide="shopping-cart"></i>加入购物车</button></div></div></article>`).join(''):'<div class="empty-state"><i data-lucide="star"></i><h2>还没有收藏商品。</h2><button class="outline-btn" data-view="store">发现商品</button></div>';
     $$('[data-fav-add]',box).forEach(b=>b.onclick=()=>addCart(Number(b.dataset.favAdd)));
     $$('[data-fav-remove]',box).forEach(b=>b.onclick=()=>toggleFavorite(Number(b.dataset.favRemove)));
+    $('[data-view="store"]',box)?.addEventListener('click',()=>navigateConsumer('store'));
+    lucide.createIcons();
   }catch(e){toast(e.message)}
 }
 async function loadProducts(){loadShowcase();const request=++state.productRequest;const cat=$('input[name="category"]:checked')?.value||'';const sort=$('#sort-select').value;try{let r;if(state.query.trim())r=await api('/store/search',{method:'POST',body:JSON.stringify({q:state.query,region:state.region,lang:state.lang,category:cat,sort})});else if(sort==='personalized')r=await api(`/store/recommendations?region=${state.region}&lang=${state.lang}&limit=12`);else r=await api(`/store/products?region=${state.region}&lang=${state.lang}&category=${encodeURIComponent(cat)}&sort=${sort}`);if(request!==state.productRequest)return;state.products=r.data;renderProducts();if(state.query.trim()&&state.user?.role==='consumer')loadSearchHistory();}catch(e){if(request===state.productRequest&&e.name!=='AbortError')toast(e.message)}}
@@ -296,6 +351,7 @@ function setGuideOpen(open){
   const drawer=$('#guide-drawer');
   drawer.classList.toggle('open',open);
   drawer.inert=!open;
+  $('#guide-scrim').hidden=!open;
   syncAgentState();
 }
 let guideTrigger;
@@ -306,7 +362,7 @@ function closeGuide(){
 function openGuide(channel='shopping'){
   if(channel==='support'&&state.user?.role!=='consumer'){if(!state.user)showAuth();toast('请登录消费者账号使用售后客服');return}
   if($('#guide-drawer').inert)guideTrigger=document.activeElement;
-  setGuideOpen(true);selectChatChannel(channel);$('#chat-input').focus();
+  setGuideOpen(true);selectChatChannel(channel);$('#chat-input').focus({preventScroll:true});
 }
 function chatMessages(channel=state.chatChannel){return $(`[data-chat-messages="${channel}"]`)}
 function addChat(text,who='user',channel=state.chatChannel,createdAt){
@@ -340,7 +396,8 @@ function appendChatProducts(container,products,quote){
   $$('[data-chat-product]',cards).forEach(link=>link.onclick=event=>{
     if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
     event.preventDefault();
-    if(location.hash===link.hash)routeProduct();else location.hash=link.hash;
+    if(location.hash!==link.hash)history.pushState(null,'',link.hash);
+    routeProduct();
   });
   $$('[data-chat-add]',cards).forEach(button=>button.onclick=()=>addCart(Number(button.dataset.chatAdd)));
 }
@@ -549,23 +606,24 @@ async function loadOrders(){
     for(const item of returns.data)if(!returnByOrder.has(item.order_id))returnByOrder.set(item.order_id,item);
     $('#orders-list').innerHTML=orders.data.length?orders.data.map(o=>{
       const ret=returnByOrder.get(o.id);
-      return `<article class="order-card"><div><h3>${o.id}</h3>
-        <p data-user-content>${o.items.map(x=>`${escapeHtml(x.product.title)} × ${x.quantity}`).join(' / ')}</p>
-        <small>${detailDate(o.created_at)} · ${o.region}</small><div class="order-actions">
-        <button data-timeline="${o.id}">物流详情</button><button data-support="${o.id}">联系客服</button>
+      return `<article class="order-card"><header class="order-card-head"><div><h3>${o.id}</h3><time datetime="${escapeHtml(o.created_at)}">${detailDate(o.created_at)}</time></div>
+        <span class="status-chip ${o.status==='COMPLETED'?'green':o.status==='REFUNDED'?'gray':o.status==='SHIPPED'?'blue':'orange'}">${t(statusLabel(o.status))}</span></header>
+        <div class="order-card-body"><ul class="order-items">${o.items.map(x=>`<li>${productImage(x.product)}<div><b data-user-content>${escapeHtml(x.product.title)}</b><small>${t('数量')} × ${x.quantity}</small><strong>${money(x.line_total,o.currency)}</strong></div></li>`).join('')}</ul>
+        <div class="order-summary"><small>订单总额 · ${o.region}</small><strong>${money(o.total,o.currency)}</strong><div class="order-checkpoint"><i data-lucide="circle-check"></i><span>订单已付款<br><small>${detailDate(o.created_at)}</small></span></div></div></div>
+        <div class="order-actions">
+        <button data-timeline="${o.id}"><i data-lucide="route"></i>物流详情</button><button data-support="${o.id}"><i data-lucide="headset"></i>联系客服</button>
         ${o.status!=='REFUNDED'&&(!ret||ret.status==='REJECTED')?`<button class="primary" data-return="${o.id}">申请退货</button>`:''}
         ${o.status==='COMPLETED'&&!o.review?`<button data-review-order="${o.id}">评价订单</button>`:''}
         ${o.review?`<span class="status-chip green">${t(`已评价 ★${o.review.score}`)}</span>`:''}</div>
         ${o.review?`<div class="order-review"><p>${t('我的评价')}：${escapeHtml(o.review.content)}</p>${o.review.reply?`<p class="review-reply">${t('商家回复')}：${escapeHtml(o.review.reply)}</p>`:''}</div>`:''}
         ${ret?`<div class="return-progress"><span class="status-chip ${ret.status==='REFUNDED'?'green':ret.status==='REJECTED'?'gray':'orange'}">${t('售后')}：${t(returnStatusLabel(ret.status))}</span>
-        <small data-user-content>${escapeHtml(ret.review_note||ret.reason)}${ret.refund_id?` · ${t('退款')} ${money(ret.refund_amount,ret.currency)}`:''}</small></div>`:''}</div>
-        <div><b>${money(o.total,o.currency)}</b><p data-user-content>${escapeHtml(o.address)}</p></div>
-        <div class="order-status"><span class="status-chip ${o.status==='COMPLETED'?'green':o.status==='REFUNDED'?'gray':o.status==='SHIPPED'?'blue':'orange'}">${t(statusLabel(o.status))}</span></div></article>`;
+        <small data-user-content>${escapeHtml(ret.review_note||ret.reason)}${ret.refund_id?` · ${t('退款')} ${money(ret.refund_amount,ret.currency)}`:''}</small></div>`:''}</article>`;
     }).join(''):'<div class="empty-state">还没有订单，去发现一些适合你的商品吧。</div>';
     $$('[data-timeline]').forEach(b=>b.onclick=()=>showTimeline(b.dataset.timeline));
     $$('[data-support]').forEach(b=>b.onclick=()=>showSupport(b.dataset.support));
     $$('[data-return]').forEach(b=>b.onclick=()=>showReturn(b.dataset.return));
     $$('[data-review-order]').forEach(b=>b.onclick=()=>showOrderReview(b.dataset.reviewOrder));
+    lucide.createIcons();
   }catch(error){toast(error.message)}
 }
 async function renderOrderMap(id){
@@ -610,11 +668,15 @@ function showOrderReview(id){$('#modal').classList.remove('hidden');$('#modal-co
 function showReturn(id){$('#modal').classList.remove('hidden');$('#modal-content').innerHTML=`<h2>申请整单退货</h2><p style="color:var(--muted);font-size:13px">支持签收后 7 天内申请，商家审核后会在此显示进度。</p><form id="return-form" class="form-grid"><label>退货原因<textarea name="reason" required minlength="2" maxlength="300" placeholder="请描述商品问题或退货原因"></textarea></label><div class="form-actions"><button type="button" class="outline-btn" id="return-cancel">取消</button><button class="primary-btn">提交申请</button></div></form>`;$('#return-cancel').onclick=()=>$('#modal').classList.add('hidden');$('#return-form').onsubmit=async e=>{e.preventDefault();const reason=new FormData(e.target).get('reason');try{const r=await api(`/store/orders/${id}/returns`,{method:'POST',body:JSON.stringify({email:state.user.email,reason})});$('#modal').classList.add('hidden');toast(r.data.message);loadOrders()}catch(err){toast(err.message)}}}
 function showReturnReview(id,version){$('#modal').classList.remove('hidden');$('#modal-content').innerHTML=`<h2>审核退货申请</h2><form id="return-review-form" class="form-grid"><label>审核决定<select name="decision"><option value="APPROVED">通过</option><option value="REJECTED">拒绝</option></select></label><label>审核说明<textarea name="note" required minlength="2" maxlength="300" placeholder="说明审核依据"></textarea></label><div class="form-actions"><button type="button" class="outline-btn" id="review-cancel">取消</button><button class="primary-btn">提交审核</button></div></form>`;$('#review-cancel').onclick=()=>$('#modal').classList.add('hidden');$('#return-review-form').onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));try{await api(`/merchant/returns/${id}/review`,{method:'PATCH',body:JSON.stringify({...data,expected_version:version})});$('#modal').classList.add('hidden');toast('退货审核已更新');loadMerchant()}catch(err){toast(err.message)}}}
 function showReturnRefund(id,version){$('#modal').classList.remove('hidden');$('#modal-content').innerHTML=`<h2>确认模拟退款</h2><p style="color:var(--muted);font-size:13px">退款金额按订单原支付金额处理；勾选库存回补后，订单商品会恢复到可售库存。</p><form id="return-refund-form" class="form-grid"><label><input type="checkbox" name="restock" value="true" checked> 退款后回补库存</label><label>处理说明<textarea name="note" required minlength="2" maxlength="300" placeholder="填写退款处理说明"></textarea></label><div class="form-actions"><button type="button" class="outline-btn" id="refund-cancel">取消</button><button class="primary-btn">确认退款</button></div></form>`;$('#refund-cancel').onclick=()=>$('#modal').classList.add('hidden');$('#return-refund-form').onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));try{await api(`/merchant/returns/${id}/refund`,{method:'POST',body:JSON.stringify({...data,restock:data.restock==='true',expected_version:version})});$('#modal').classList.add('hidden');toast('模拟退款已完成');loadMerchant()}catch(err){toast(err.message)}}}
-function replyReview(orderId){
-  $('#modal').classList.remove('hidden');
-  $('#modal-content').innerHTML=`<h2>回复用户评价</h2><form id="review-reply-form" class="form-grid"><label>回复内容<textarea name="content" required minlength="2" maxlength="1000" placeholder="回复用户的购物体验"></textarea></label><div class="form-actions"><button type="button" class="outline-btn" id="reply-cancel">取消</button><button class="primary-btn">发布回复</button></div></form>`;
-  $('#reply-cancel').onclick=()=>$('#modal').classList.add('hidden');
-  $('#review-reply-form').onsubmit=async e=>{e.preventDefault();try{await api(`/merchant/reviews/${orderId}/reply`,{method:'POST',body:JSON.stringify({content:new FormData(e.target).get('content')})});$('#modal').classList.add('hidden');toast('评价回复已发布');loadMerchant()}catch(err){toast(err.message)}};
+function replyReview(trigger){
+  $('#review-reply-row')?.remove();
+  const row=trigger.closest('tr');
+  const editor=row.parentElement.insertRow(row.sectionRowIndex+1);
+  editor.id='review-reply-row';
+  editor.innerHTML=`<td colspan="${row.cells.length}"><form id="review-reply-form" class="form-grid"><label>回复内容<textarea name="content" required minlength="2" maxlength="1000" placeholder="回复用户的购物体验"></textarea></label><div class="form-actions"><button type="button" class="outline-btn" id="reply-cancel">取消</button><button class="primary-btn">发布回复</button></div></form></td>`;
+  $('#reply-cancel').onclick=()=>{editor.remove();trigger.focus()};
+  $('textarea',editor).focus();
+  $('#review-reply-form').onsubmit=async e=>{e.preventDefault();try{await api(`/merchant/reviews/${trigger.dataset.reviewReply}/reply`,{method:'POST',body:JSON.stringify({content:new FormData(e.target).get('content')})});editor.remove();toast('评价回复已发布');await loadMerchant();$(`[data-review-detail="${trigger.dataset.reviewReply}"]`)?.focus()}catch(err){toast(err.message)}};
 }
 function localDateTimeValue(value){
   const date=new Date(value),pad=number=>String(number).padStart(2,'0');
@@ -643,9 +705,9 @@ function renderListingDrafts(drafts=state.listingDrafts){
   box.innerHTML=drafts.map(draft=>`<article class="listing-draft-card" data-draft-id="${escapeHtml(draft.id)}"><div class="listing-draft-head"><div><b data-user-content>${escapeHtml(draft.title)}</b><small>${escapeHtml(t(draft.category))} · ${money(draft.price_cny,'CNY')} · ${t('库存')} ${draft.stock}</small></div><span class="status-chip ${draft.status==='APPROVED'?'green':'orange'}">${t(draft.status==='APPROVED'?'已发布':'待审核')}</span></div>
     <p class="form-note">${t(draft.generation_source==='qwen'?'模型生成，发布前请核对三语文案。':draft.generation_source==='local_fallback'?'本地基础草稿，请补全并核对翻译。':'历史草稿，请核对并补全文案。')}</p>
     ${draft.images?.length?`<div class="listing-draft-images">${draft.images.map(image=>`<img src="${escapeHtml(image)}" alt="${escapeHtml(draft.title)}">`).join('')}</div>`:''}
-    <form data-draft-copy="${escapeHtml(draft.id)}" class="form-grid"><label>商品描述<textarea name="description" required minlength="10" maxlength="2000" ${draft.status==='APPROVED'?'readonly':''}>${escapeHtml(draft.description)}</textarea></label>
-    ${['en','ja'].map(lang=>`<label>${t(lang==='en'?'英文标题':'日文标题')}<input name="title_${lang}" required maxlength="120" value="${escapeHtml(draft.translations?.[lang]||'')}" ${draft.status==='APPROVED'?'readonly':''}></label>
-      <label>${t(lang==='en'?'英文描述':'日文描述')}<textarea name="description_${lang}" required minlength="10" maxlength="2000" ${draft.status==='APPROVED'?'readonly':''}>${escapeHtml(draft.description_translations?.[lang]||'')}</textarea></label>`).join('')}
+    <form data-draft-copy="${escapeHtml(draft.id)}" class="form-grid"><div class="draft-languages"><fieldset><legend>CN</legend><b data-user-content>${escapeHtml(draft.title)}</b><label>商品描述<textarea name="description" required minlength="10" maxlength="2000" ${draft.status==='APPROVED'?'readonly':''}>${escapeHtml(draft.description)}</textarea></label></fieldset>
+    ${['en','ja'].map(lang=>`<fieldset><legend>${lang.toUpperCase()}</legend><label>${t(lang==='en'?'英文标题':'日文标题')}<input name="title_${lang}" required maxlength="120" value="${escapeHtml(draft.translations?.[lang]||'')}" ${draft.status==='APPROVED'?'readonly':''}></label>
+      <label>${t(lang==='en'?'英文描述':'日文描述')}<textarea name="description_${lang}" required minlength="10" maxlength="2000" ${draft.status==='APPROVED'?'readonly':''}>${escapeHtml(draft.description_translations?.[lang]||'')}</textarea></label></fieldset>`).join('')}</div>
     ${draft.status==='PENDING_REVIEW'?'<div class="form-actions"><button class="primary-btn">审核通过并发布</button></div>':''}</form></article>`).join('');
   $$('[data-draft-copy]',box).forEach(form=>form.onsubmit=async event=>{
     event.preventDefault();
@@ -655,9 +717,14 @@ function renderListingDrafts(drafts=state.listingDrafts){
       await api(`/merchant/listing-drafts/${encodeURIComponent(form.dataset.draftCopy)}/approve`,{method:'POST',body:JSON.stringify({
         description:fields.description,translations:{en:fields.title_en,ja:fields.title_ja},
         description_translations:{en:fields.description_en,ja:fields.description_ja}})});
-      toast('商品已发布');await loadMerchant();
+      setListingStep(3);toast('商品已发布');await loadMerchant();
     }catch(error){toast(error.message);button.disabled=false}
   });
+}
+function syncListingStep(){
+  if($('#listing-form'))return;
+  if(state.listingDrafts.length)setListingStep(state.listingDrafts[0].status==='APPROVED'?3:2);
+  else showListing();
 }
 async function loadMerchant(){
   if(state.user?.role!=='merchant')return;
@@ -669,41 +736,60 @@ async function loadMerchant(){
       api('/merchant/analytics/agents'),api('/merchant/reviews'),api('/merchant/listing-drafts')]);
     if(request!==state.merchantRequest)return;
     state.merchantProducts=products.data;renderProductData();renderListingDrafts(drafts.data);
+    if(state.merchantPage==='listing')syncListingStep();
     await loadCatalogProducts();if(request!==state.merchantRequest)return;
-    $('#merchant-kpis').innerHTML=[['商品总数',d.data.products,'件','库存健康'],['累计销售',money(d.data.sales,'CNY'),'','模拟支付已记录'],
-      ['订单总数',d.data.orders,'笔','含跨境订单'],['待处理',d.data.pending,'笔','需要跟进'],['收藏用户',d.data.favorite_users,'人','已收藏商品']]
-      .map(x=>`<div class="kpi"><small>${t(x[0])}</small><strong>${x[1]}${t(x[2])}</strong><em>↗ ${t(x[3])}</em></div>`).join('');
-    $('#merchant-orders').innerHTML=o.data.length?o.data.map(x=>`<div class="merchant-order"><div><b>${escapeHtml(x.id)}</b>
-      <small><span data-user-content>${escapeHtml(x.customer_name)}</span> · ${money(x.total,x.currency)} · ${t(statusLabel(x.status))}</small>
-      ${x.shipment?.carrier||x.shipment?.tracking_number?`<small data-user-content>${escapeHtml(x.shipment.carrier||t('未填写承运商'))} · ${escapeHtml(x.shipment.tracking_number||t('未填写运单号'))}</small>`:''}</div>
-      <div class="merchant-order-actions"><button data-order-detail="${x.id}">查看详情</button>${x.status==='PAID'?`<button data-ship="${x.id}">标记发货 →</button>`:x.status==='SHIPPED'?`<button data-shipment="${x.id}">更新物流节点</button>`:''}</div></div>`).join(''):'<small>暂无订单</small>';
+    $('#merchant-kpis').innerHTML=[['商品总数',d.data.products,'package','件'],['累计销售',money(d.data.sales,'CNY'),'chart-no-axes-combined',''],
+      ['订单总数',d.data.orders,'clipboard-list','笔'],['待处理',d.data.pending,'clock-3','笔'],['收藏用户',d.data.favorite_users,'heart','人']]
+      .map(([label,value,icon,unit])=>`<div class="kpi"><i data-lucide="${icon}"></i><small>${t(label)}</small><strong>${value}${t(unit)}</strong></div>`).join('');
+    renderMerchantTable('merchant-orders',['订单号','用户','订单总额','状态','物流信息','操作'],o.data.map(x=>({
+      search:`${x.id} ${x.customer_name} ${x.shipment.tracking_number}`,status:x.status,date:localDateTimeValue(x.created_at).slice(0,10),
+      cells:[`<b>${escapeHtml(x.id)}</b><small>${detailDate(x.created_at)}</small>`,
+        `<span data-user-content>${escapeHtml(x.customer_name)}</span><small>${x.region}</small>`,money(x.total,x.currency),
+        `<span class="status-chip ${x.status==='COMPLETED'?'green':x.status==='SHIPPED'?'blue':x.status==='PAID'?'orange':'gray'}">${t(statusLabel(x.status))}</span>`,
+        x.shipment.carrier||x.shipment.tracking_number?`<span data-user-content>${escapeHtml(x.shipment.carrier||t('未填写承运商'))} · ${escapeHtml(x.shipment.tracking_number||t('未填写运单号'))}</span>`:'<span>尚未填写</span>',
+        `<div class="record-actions"><button data-order-detail="${x.id}">查看详情</button>${x.status==='PAID'?`<button data-ship="${x.id}">标记发货 →</button>`:x.status==='SHIPPED'?`<button data-shipment="${x.id}">更新物流节点</button>`:''}</div>`]
+    })));
     $$('[data-order-detail]').forEach(b=>b.onclick=()=>showMerchantOrder(b.dataset.orderDetail));
     $$('[data-ship]').forEach(b=>b.onclick=()=>shipOrder(b.dataset.ship));
     $$('[data-shipment]').forEach(b=>b.onclick=()=>advanceShipment(b.dataset.shipment));
     const max=Math.max(...a.data.regions.map(x=>x.views),1);
-    $('#analytics').innerHTML=a.data.regions.map(x=>`<div class="region-row" data-region="${x.region}"><b>${x.region}</b><div><div class="bar"><i style="width:${Math.max(x.views/max*100,4)}%"></i></div><span>${x.views} ${t('次浏览')} · ${x.orders} ${t('单')}</span></div><strong>${x.conversion}%</strong></div>`).join('');
-    $('#merchant-reviews').innerHTML=reviews.data.length?reviews.data.map(x=>`<div class="merchant-list-row"><div>
-      <b data-user-content>★ ${x.score} · ${escapeHtml(x.display_name)}</b><small data-user-content>${x.order_id} · ${x.items.map(item=>escapeHtml(item.product.title)).join('、')}</small>
-      <small data-user-content>${escapeHtml(x.content)}</small>${x.reply?`<small class="review-reply">${t('商家回复')}：${escapeHtml(x.reply)}</small>`:''}</div>
-      <div class="return-actions"><button data-review-detail="${x.order_id}">查看详情</button>${x.reply?'':`<button data-review-reply="${x.order_id}">回复</button>`}</div></div>`).join(''):'<small>暂无用户评价</small>';
-    $$('[data-review-reply]').forEach(b=>b.onclick=()=>replyReview(b.dataset.reviewReply));
+    $('#analytics').innerHTML=a.data.regions.map(x=>`<div class="region-row" data-region="${x.region}"><b>${x.region}</b><div><div class="bar"><i style="width:${x.views/max*100}%"></i></div><span>${x.views} ${t('次浏览')}</span></div><strong>${x.orders} ${t('单')}</strong></div>`).join('');
+    renderMerchantTable('merchant-reviews',['商品','用户','评分','评价内容','操作'],reviews.data.map(x=>{
+      const products=x.items.map(item=>item.product.title).join('、');
+      return {search:`${products} ${x.display_name} ${x.content}`,status:String(x.score),cells:[
+        `<b data-user-content>${escapeHtml(products)}</b><small>${escapeHtml(x.order_id)}</small>`,`<span data-user-content>${escapeHtml(x.display_name)}</span><small>${detailDate(x.created_at)}</small>`,
+        `<span class="rating-stars" aria-label="${x.score}/5">${'★'.repeat(x.score)}<span>${'☆'.repeat(5-x.score)}</span></span>`,
+        `<span data-user-content>${escapeHtml(x.content)}</span>${x.reply?`<small class="review-reply">${t('商家回复')}：${escapeHtml(x.reply)}</small>`:''}`,
+        `<div class="record-actions"><button data-review-detail="${x.order_id}">查看详情</button>${x.reply?'':`<button data-review-reply="${x.order_id}">回复</button>`}</div>`]};
+    }));
+    $$('[data-review-reply]').forEach(b=>b.onclick=()=>replyReview(b));
     $$('[data-review-detail]').forEach(b=>b.onclick=()=>showReviewDetail(reviews.data.find(x=>x.order_id===b.dataset.reviewDetail)));
-    $('#merchant-returns').innerHTML=returns.data.length?returns.data.map(x=>`<div class="merchant-list-row"><div><b>${x.id}</b><small data-user-content>${escapeHtml(x.customer_name)} · ${escapeHtml(x.reason)}</small></div>
-      <div class="return-actions"><span class="status-chip ${x.status==='REFUNDED'?'green':x.status==='REJECTED'?'gray':'orange'}">${t(returnStatusLabel(x.status))}</span>
-      <button data-return-detail="${x.id}">查看详情</button>${x.status==='REQUESTED'?`<button data-return-review="${x.id}" data-version="${x.version}">审核</button>`:''}
-      ${x.status==='APPROVED'?`<button data-return-refund="${x.id}" data-version="${x.version}">退款</button>`:''}</div></div>`).join(''):'<small>暂无待处理售后</small>';
+    renderMerchantTable('merchant-returns',['售后单号','用户','退货原因','状态','操作'],returns.data.map(x=>({
+      search:`${x.id} ${x.order_id} ${x.customer_name} ${x.items.map(item=>item.product.title).join(' ')}`,status:x.status,
+      cells:[`<b>${x.id}</b><small>${x.order_id} · ${detailDate(x.created_at)}</small>`,`<span data-user-content>${escapeHtml(x.customer_name)}</span>`,`<span data-user-content>${escapeHtml(x.reason)}</span>`,
+        `<span class="status-chip ${x.status==='REFUNDED'?'green':x.status==='REJECTED'?'gray':'orange'}">${t(returnStatusLabel(x.status))}</span>`,
+        `<div class="record-actions"><button data-return-detail="${x.id}">查看详情</button>${x.status==='REQUESTED'?`<button data-return-review="${x.id}" data-version="${x.version}">审核</button>`:''}
+        ${x.status==='APPROVED'?`<button data-return-refund="${x.id}" data-version="${x.version}">退款</button>`:''}</div>`]
+    })));
     $$('[data-return-detail]').forEach(b=>b.onclick=()=>showReturnDetail(returns.data.find(x=>x.id===b.dataset.returnDetail)));
     $$('[data-return-review]').forEach(b=>b.onclick=()=>showReturnReview(b.dataset.returnReview,Number(b.dataset.version)));
     $$('[data-return-refund]').forEach(b=>b.onclick=()=>showReturnRefund(b.dataset.returnRefund,Number(b.dataset.version)));
-    $('#agent-runs').innerHTML=runs.data.length?runs.data.map(x=>`<div class="merchant-list-row"><div><b>${runType(x.agent_type)}</b><small>${escapeHtml(detailDate(x.created_at))}</small>
-      <small>${x.usage?.total_tokens??t('未记录')} Token · ${Math.round(x.confidence*100)}% · ${x.latency_ms==null?t('耗时未记录'):x.latency_ms+' ms'}</small></div><button data-run-detail="${x.id}">查看详情</button></div>`).join(''):'<small>暂无运行记录</small>';
+    renderMerchantTable('agent-runs',['运行编号','Agent','处理耗时','总 Token','操作'],runs.data.map(x=>({
+      search:x.id,cells:[`<b>${escapeHtml(x.id)}</b><small>${detailDate(x.created_at)}</small>`,
+        `<b>${runType(x.agent_type)}</b><small>${usageSource(x.usage)}</small>`,x.latency_ms==null?t('未记录'):x.latency_ms+' ms',
+        x.usage?.total_tokens??t('未记录'),`<div class="record-actions"><button data-run-detail="${x.id}">查看详情</button></div>`]
+    })));
     $$('[data-run-detail]').forEach(b=>b.onclick=()=>showAgentRun(b.dataset.runDetail));
     const rs=recommendationStats.data,as=agentStats.data,monitor=as.monitoring;
     const telemetryLabel={configured:'Langfuse 已配置',unconfigured:'Langfuse 待配置',disabled:'Langfuse 未启用'}[as.langfuse.state];
-    $('#agent-metrics').innerHTML=`<div class="metric-strip"><span>${t('推荐样本')} <b>${rs.samples}</b></span><span>${t('加购率')} <b>${rs.cart_add_rate}%</b></span><span>${t('购买率')} <b>${rs.purchase_rate}%</b></span></div>
-      <div class="metric-strip"><span>${t('Agent 运行')} <b>${as.total}</b></span><span>${t('平均置信度')} <b>${Math.round(as.avg_confidence*100)}%</b></span><span>${t('反馈评分')} <b>${as.feedback_count?as.avg_score:t('暂无')}</b></span><span>${t('有帮助率')} <b>${as.feedback_count?as.helpful_rate+'%':t('暂无')}</b></span></div>
-      <div class="metric-strip"><span>${t(telemetryLabel)}</span><span>${t('平均耗时')} <b>${monitor.avg_latency_ms==null?t('未记录'):monitor.avg_latency_ms+' ms'}</b></span><span>${t('P95 耗时')} <b>${monitor.p95_latency_ms==null?t('未记录'):monitor.p95_latency_ms+' ms'}</b></span><span>${t('模型调用失败')} <b>${monitor.model_failures} / ${monitor.model_calls}</b></span><span>${t('本地兜底次数')} <b>${monitor.fallback_count}</b></span></div>
-      <div class="metric-strip"><span>${t('已报告 Token')} <b>${monitor.reported_total_tokens??t('未记录')}</b></span><span>${t('用量未知运行')} <b>${monitor.unknown_usage_runs||0}</b></span><span>${t(as.langfuse.capture_content?'正文采集已开启':'正文采集已关闭')}</span></div>`;
+    $('#agent-metrics').innerHTML=`<div class="telemetry-ribbon">${[
+      ['Agent 运行',as.total,'activity'],['平均耗时',monitor.avg_latency_ms==null?t('未记录'):monitor.avg_latency_ms+' ms','timer'],
+      ['P95 耗时',monitor.p95_latency_ms==null?t('未记录'):monitor.p95_latency_ms+' ms','gauge'],
+      ['已报告 Token',monitor.reported_total_tokens??t('未记录'),'layers'],['Langfuse',t(telemetryLabel),'radio'],
+      ['反馈评分',as.feedback_count?as.avg_score:t('暂无'),'star'],
+    ].map(([label,value,icon])=>`<div class="kpi"><i data-lucide="${icon}"></i><small>${t(label)}</small><strong>${value}</strong></div>`).join('')}</div>
+      <div class="metric-strip"><span>${t('推荐样本')} <b>${rs.samples}</b></span><span>${t('加购率')} <b>${rs.cart_add_rate}%</b></span><span>${t('购买率')} <b>${rs.purchase_rate}%</b></span><span>${t('平均置信度')} <b>${Math.round(as.avg_confidence*100)}%</b></span><span>${t('有帮助率')} <b>${as.feedback_count?as.helpful_rate+'%':t('暂无')}</b></span><span>${t('模型调用失败')} <b>${monitor.model_failures} / ${monitor.model_calls}</b></span><span>${t('本地兜底次数')} <b>${monitor.fallback_count}</b></span><span>${t('用量未知运行')} <b>${monitor.unknown_usage_runs||0}</b></span><span>${t(as.langfuse.capture_content?'正文采集已开启':'正文采集已关闭')}</span></div>`;
+    lucide.createIcons();
   }catch(error){toast(error.message)}
 }
 const CARRIERS=['顺丰国际','EMS 国际','中通国际','圆通国际','京东物流','菜鸟无忧物流','DHL Express','FedEx','UPS','日本邮政'];
@@ -718,11 +804,18 @@ async function shipOrder(id){
   }catch(e){toast(e.message)}
 }
 async function advanceShipment(id){const location=window.prompt('物流到达地点（如：东京分拨中心）');if(!location?.trim())return;const complete=window.confirm('如果已送达收货地址，请选择“确定”；否则选择“取消”记录运输节点。');const detail=window.prompt('节点说明（可选）')||'';try{await api(`/merchant/orders/${id}/shipment-events`,{method:'POST',body:JSON.stringify({status:complete?'COMPLETED':'SHIPPED',location:location.trim(),detail})});toast(complete?'已确认送达':'物流节点已更新');loadMerchant()}catch(e){toast(e.message)}}
-function showListing(){
-  $('#modal').classList.remove('hidden');
-  $('#modal-content').innerHTML=`<h2>AI 商品上架管家</h2><p class="form-note">输入商品资料并上传图片；每次生成都会保留为独立草稿，审核后才会发布。</p><form id="listing-form" class="form-grid"><label>商品名称<input name="title" required value="轻量防水旅行背包 Pro"></label><label>商品描述<textarea name="description" minlength="10" maxlength="2000"></textarea></label><label>商品类目<select name="category">${CATEGORY_OPTIONS.map(category => `<option value="${escapeHtml(category)}" ${category==='旅行装备'?'selected':''}>${escapeHtml(category)}</option>`).join('')}</select></label><label>价格（分）<input type="number" name="price_cny" value="29900" min="1" required></label><label>库存<input type="number" name="stock" value="50" min="0" required></label><label>图片地址（每行一张，发布至少三张）<textarea name="image_urls" rows="2" placeholder="https://..."></textarea></label>${imagePickerMarkup()}<div class="form-actions"><button type="button" class="outline-btn" id="cancel-modal">取消</button><button class="primary-btn">生成草稿</button></div></form>`;
+function setListingStep(step){
+  $$('.listing-flow .flow-step').forEach((item,index)=>{
+    item.classList.toggle('active',index===step-1);item.classList.toggle('done',index<step-1);
+    if(index===step-1)item.setAttribute('aria-current','step');else item.removeAttribute('aria-current');
+  });
+}
+function showListing(focus=false){
+  if($('#listing-form')){if(focus)$('#listing-form [name="title"]').focus();return}
+  setListingStep(1);
+  $('#listing-entry').innerHTML=`<form id="listing-form" class="form-grid"><div class="listing-upload">${imagePickerMarkup()}</div><label>商品名称<input name="title" required></label><label>商品描述<textarea name="description" minlength="10" maxlength="2000"></textarea></label><label>商品类目<select name="category">${CATEGORY_OPTIONS.map(category => `<option value="${escapeHtml(category)}" ${category==='旅行装备'?'selected':''}>${escapeHtml(category)}</option>`).join('')}</select></label><label>价格（分）<input type="number" name="price_cny" min="1" required></label><label>库存<input type="number" name="stock" min="0" required></label><label>图片地址（每行一张，发布至少三张）<textarea name="image_urls" rows="2" placeholder="https://..."></textarea></label><div class="form-actions"><button class="primary-btn">生成草稿</button></div></form>`;
   bindImagePicker($('#listing-form'));
-  $('#cancel-modal').onclick=()=>$('#modal').classList.add('hidden');
+  if(focus)$('#listing-form [name="title"]').focus();
   $('#listing-form').onsubmit=async e=>{
     e.preventDefault();
     const submit=$('.primary-btn',e.target);if(submit.disabled)return;submit.disabled=true;
@@ -733,22 +826,30 @@ function showListing(){
       const result=await api('/merchant/listing-drafts/generate',{method:'POST',body:JSON.stringify(data)});
       state.listingDrafts=[result.data,...state.listingDrafts.filter(draft=>draft.id!==result.data.id)];
       renderListingDrafts();
-      $('#modal').classList.add('hidden');
+      $('#listing-entry').replaceChildren();
+      setListingStep(2);
+      $('[data-draft-copy] textarea')?.focus();
       toast('草稿已保存，可继续生成下一件商品');
     }catch(error){toast(error.message)}finally{submit.disabled=false}
   };
 }
 function bind(){
   bindCatalog();
-  $$('.nav-btn,[data-view="store"]').forEach(b=>b.onclick=()=>switchView(b.dataset.view));
+  $$('button[data-view]').forEach(b=>b.onclick=()=>b.dataset.view==='merchant'?switchView('merchant'):navigateConsumer(b.dataset.view));
   $('#region-select').onchange=e=>changeMarket(e.target.value);
+  $$('[data-market-option]').forEach(b=>b.onclick=()=>{
+    if(b.dataset.marketOption===state.region)return;
+    $('#region-select').value=b.dataset.marketOption;
+    $('#region-select').dispatchEvent(new Event('change'));
+  });
   $('#sort-select').onchange=loadProducts;
+  $('#in-stock-only').onchange=renderProducts;
   $$('input[name="category"]').forEach(x=>x.onchange=loadProducts);
-  $('#clear-filter').onclick=()=>{document.querySelector('input[name="category"][value=""]').checked=true;state.query='';$('#search-input').value='';loadProducts()};
+  $('#clear-filter').onclick=()=>{document.querySelector('input[name="category"][value=""]').checked=true;$('#in-stock-only').checked=false;state.query='';$('#search-input').value='';loadProducts()};
   $('#search-btn').onclick=()=>{state.query=$('#search-input').value;loadProducts()};
   $('#search-input').onkeydown=e=>{if(e.key==='Enter')$('#search-btn').click()};
   $$('.quick-tags button').forEach(b=>b.onclick=()=>{$('#search-input').value=b.dataset.q;state.query=b.dataset.q;loadProducts()});
-  $$('.view-toggle button').forEach(b=>b.onclick=()=>{$$('.view-toggle button').forEach(x=>x.classList.remove('selected'));b.classList.add('selected');state.layout=b.dataset.layout;renderProducts()});
+  $$('.view-toggle button').forEach(b=>b.onclick=()=>{$$('.view-toggle button').forEach(x=>{x.classList.toggle('selected',x===b);x.setAttribute('aria-pressed',String(x===b))});state.layout=b.dataset.layout;renderProducts()});
   $('#open-cart').onclick=()=>showCart();
   $('#open-guide').onclick=()=>openGuide();
   $('#hero-open-guide')?.addEventListener('click',()=>openGuide());
@@ -757,13 +858,15 @@ function bind(){
   $$('[data-chat-channel]').forEach(button=>button.onclick=()=>openGuide(button.dataset.chatChannel));
   $('#chat-suggestions').onclick=e=>{const button=e.target.closest('button');if(button)chat(button.textContent)};
   $('#close-guide').onclick=closeGuide;
+  $('#guide-scrim').onclick=closeGuide;
   $('#guide-drawer').onkeydown=event=>{if(event.key==='Escape')closeGuide()};
   $('#chat-form').onsubmit=e=>{e.preventDefault();const i=$('#chat-input');if(i.value.trim()){chat(i.value.trim());i.value=''}};
   $('#login-button').onclick=()=>showAuth('login');$('#register-button').onclick=()=>showAuth('register');
-  $('#user-avatar').onclick=showAccount;$('#open-listing').onclick=showListing;$('#refresh-merchant').onclick=loadMerchant;
+  $('#user-avatar').onclick=showAccount;$('#open-listing').onclick=()=>showListing(true);$('#refresh-merchant').onclick=loadMerchant;
   $('#modal').onclick=e=>{if(e.target.id==='modal')closeProductDetail()};
   window.addEventListener('hashchange',routeAuth);
   window.addEventListener('hashchange',routeProduct);
+  window.addEventListener('hashchange',routeConsumer);
   const syncMotion=()=>{
     document.body.dataset.motion=document.hidden?'paused':'running';
     if(document.hidden||motionPreference.matches)$('#cart-count').getAnimations().forEach(animation=>animation.cancel());
@@ -776,4 +879,4 @@ function bind(){
 window.addEventListener('storage',async event=>{if(event.key==='atlas_token'&&event.newValue!==state.token){setIdentity(event.newValue?{token:event.newValue,user:null}:null,false);await restoreAuth();loadProducts()}});
 const startupRoute=location.hash;
 bind();bindWorkbench();bindCarousel();bindAuthArt();lucide.createIcons();updateRoleUI();bindLocale();
-restoreAuth().then(async()=>{await loadCategoryOptions();loadProducts();if(startupRoute.startsWith('#merchant/')){history.replaceState(null,'',startupRoute);routeWorkbench()}else if(startupRoute.startsWith('#auth/')){history.replaceState(history.state,'',startupRoute);routeAuth()}else routeProduct()});
+restoreAuth().then(async()=>{await loadCategoryOptions();loadProducts();if(startupRoute.startsWith('#merchant/')){history.replaceState(null,'',startupRoute);routeWorkbench()}else if(startupRoute.startsWith('#auth/')){history.replaceState(history.state,'',startupRoute);routeAuth()}else{routeProduct();routeConsumer()}});

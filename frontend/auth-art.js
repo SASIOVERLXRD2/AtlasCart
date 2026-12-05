@@ -1,23 +1,17 @@
 function bindAuthArt() {
   const view = $('#auth-view'), stage = $('.auth-showcase-stage', view), button = $('#auth-motion-toggle');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-  const lanes = $$('[data-auth-lane]', stage).map((lane, index) => {
-    const track = $('.auth-ribbon-track', lane);
-    const reverse = index % 2 === 1;
-    const duration = reverse ? 34000 : 28000;
-    const animation = track.animate([
-      {transform: reverse ? 'translate3d(-50%, 0, 0)' : 'translate3d(0, 0, 0)'},
-      {transform: reverse ? 'translate3d(0, 0, 0)' : 'translate3d(-50%, 0, 0)'},
-    ], {duration, iterations: Infinity, easing: 'linear'});
-    animation.currentTime = reverse ? 5200 : 2400;
-    return {lane, track, animation};
+  const floats = $$('.auth-product-card', stage).map((card, index) => {
+    const shift=index===1?-1:1;
+    return card.animate([{transform:'translate(0, 0)'},{transform:`translate(${shift*7}px, ${shift*-11}px)`}],
+      {duration:[8000,9000,7000][index],direction:'alternate',iterations:Infinity,easing:'ease-in-out'});
   });
   let manuallyPaused = false;
 
   const agentItems = [
     {key:'guide', title:'智能导购 Agent', desc:'多语言语义选品，自动核算目的地运费与税费。'},
-    {key:'logistics', title:'跨境物流 Agent', desc:'实时追踪清关与国际干线节点，支持 7 天无忧售后。'},
-    {key:'listing', title:'AI 商品上架管家', desc:'一键生成中英日三语详情，同步全网同款价格对照。'},
+    {key:'logistics', title:'跨境物流 Agent', desc:'查询订单物流和退货进度。'},
+    {key:'listing', title:'AI 商品上架管家', desc:'生成中英日三语草稿，审核后发布。'},
   ];
   const agentTabs = $$('[data-auth-agent]', view);
   const agentTitle = $('#auth-agent-title', view);
@@ -56,7 +50,7 @@ function bindAuthArt() {
     clearInterval(agentTimer);
     agentTimer = 0;
     if (running && agentTabs.length) {
-      agentTimer = setInterval(() => renderAgentFeed(agentIndex + 1), 4200);
+      agentTimer = setInterval(() => renderAgentFeed(agentIndex + 1), 3000);
     }
   }
 
@@ -64,7 +58,7 @@ function bindAuthArt() {
     const paused = manuallyPaused || reducedMotion.matches;
     const running = !paused && view.classList.contains('active-view') && !document.hidden;
     view.classList.toggle('auth-motion-paused', !running);
-    lanes.forEach(({animation}) => running ? animation.play() : animation.pause());
+    floats.forEach(animation => running ? animation.play() : animation.pause());
     button.setAttribute('aria-pressed', String(paused));
     button.setAttribute('aria-label', paused ? '继续商品展示' : '暂停商品展示');
     button.title = paused ? '继续商品展示' : '暂停商品展示';
@@ -73,15 +67,6 @@ function bindAuthArt() {
     lucide.createIcons();
     syncAgentTimer(running);
     syncDestinations();
-  }
-
-  if (stage) {
-    stage.addEventListener('pointerenter', () => {
-      lanes.forEach(({animation}) => { animation.playbackRate = 0.32; });
-    });
-    stage.addEventListener('pointerleave', () => {
-      lanes.forEach(({animation}) => { animation.playbackRate = 1; });
-    });
   }
 
   agentTabs.forEach((tab, i) => {

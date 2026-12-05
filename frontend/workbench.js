@@ -17,6 +17,7 @@ function setMerchantPage(page = 'overview', updateHash = true) {
   });
   if (updateHash && location.hash !== `#merchant/${page}`) location.hash = `merchant/${page}`;
   if (page === 'data') requestAnimationFrame(renderProductData);
+  if (page === 'listing' && state.merchantProducts?.length) syncListingStep();
 }
 
 function routeWorkbench() {
@@ -35,6 +36,40 @@ function clearMerchantData() {
   productDataChart = null;
   $('#catalog-search').value = '';
   $('#catalog-status').value = '';
+  $$('[data-table-controls] :is(input,select)').forEach(input=>input.value='');
+  $('#listing-entry').replaceChildren();
+  setListingStep(1);
+  syncSegments();
+}
+
+function syncSegments(){
+  $$('[data-segments]').forEach(group=>{
+    const value=document.getElementById(group.dataset.segments).value;
+    $$('button',group).forEach(button=>button.setAttribute('aria-pressed',String(button.value===value)));
+  });
+}
+
+function renderMerchantTable(id, columns, rows){
+  const target=document.getElementById(id);
+  target.innerHTML=`<div class="record-scroll" role="region" aria-label="${escapeHtml(t(columns[0]))}" tabindex="0"><table class="record-table"><thead><tr>${columns.map(label=>`<th scope="col">${t(label)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(({search,status='',date='',cells})=>`<tr data-record data-search="${escapeHtml(search.toLowerCase())}" data-status="${escapeHtml(status)}" data-date="${escapeHtml(date)}">${cells.map(cell=>`<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div><p class="record-empty hidden" role="status">没有匹配记录</p>`;
+  filterMerchantTable($(`[data-table-controls="${id}"]`));
+}
+
+function filterMerchantTable(toolbar){
+  const target=document.getElementById(toolbar.dataset.tableControls);
+  const value=selector=>$(selector,toolbar)?.value||'';
+  const query=value('[data-record-query]').trim().toLowerCase(),status=value('[data-record-status]');
+  const from=value('[data-record-from]'),to=value('[data-record-to]');
+  let shown=0;
+  for(const row of $$('[data-record]',target)){
+    const {search,status:current,date}=row.dataset;
+    row.hidden=!(search.includes(query)&&(!status||status===current)&&(!from||date>=from)&&(!to||date<=to));
+    if(!row.hidden)shown++;
+  }
+  const editor=$('#review-reply-row',target);
+  if(editor)editor.hidden=editor.previousElementSibling.hidden;
+  $('.record-empty',target)?.classList.toggle('hidden',shown>0);
 }
 
 function renderProductData() {
@@ -113,6 +148,28 @@ function renderProductData() {
 }
 
 function bindWorkbench() {
+  const rail=$('#merchant-nav-toggle');
+  rail.onclick=()=>{
+    const collapsed=rail.closest('.workbench-shell').classList.toggle('rail-collapsed');
+    rail.setAttribute('aria-expanded',String(!collapsed));
+    rail.setAttribute('aria-label',collapsed?'展开导航':'折叠导航');
+    rail.title=rail.getAttribute('aria-label');
+    rail.innerHTML=`<i data-lucide="${collapsed?'panel-left-open':'panel-left-close'}"></i>`;
+    lucide.createIcons();
+  };
+  $$('[data-segments]').forEach(group=>{
+    const select=document.getElementById(group.dataset.segments);
+    select.tabIndex=-1;select.setAttribute('aria-hidden','true');
+    group.replaceChildren(...[...select.options].map(option=>{
+      const button=document.createElement('button');
+      button.type='button';button.value=option.value;button.textContent=option.textContent;
+      button.onclick=()=>{select.value=button.value;select.dispatchEvent(new Event('change'))};
+      return button;
+    }));
+    select.addEventListener('change',syncSegments);
+  });
+  syncSegments();
+  $$('[data-table-controls]').forEach(toolbar=>toolbar.oninput=()=>filterMerchantTable(toolbar));
   $$('[data-chart-view]').forEach(button => button.onclick = () => {state.chartView=button.dataset.chartView;renderProductData()});
   $('#product-data-metric').onchange = renderProductData;
   window.addEventListener('hashchange', routeWorkbench);

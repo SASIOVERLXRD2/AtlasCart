@@ -1,5 +1,35 @@
 // Source text stays available so changing markets never translates a translation.
 const localeText = {
+  '探索全球好物，':['Discover global finds,','世界のいいものを、'],
+  '一触即达':['one click away','ワンクリックで'],
+  '热门标签：':['Popular:','人気のタグ：'],
+  '跨境配送':['Cross-border delivery','越境配送'],
+  '件商品':['products','件の商品'],
+  '订单总额':['Order total','注文合計'],
+  '订单已付款':['Order paid','支払い済み'],
+  '数量':['Quantity','数量'],
+  '物流信息':['Shipping details','配送情報'],
+  '订单状态':['Order status','注文状況'],
+  '售后状态':['Return status','返品状況'],
+  '查询订单物流和退货进度。':['Check shipment and return status.','配送状況と返品の進捗を確認。'],
+  '生成中英日三语草稿，审核后发布。':['Draft in Chinese, English and Japanese, then review and publish.','中・英・日の下書きを作成し、確認後に公開。'],
+  '折叠导航':['Collapse navigation','ナビゲーションを折りたたむ'],
+  '展开导航':['Expand navigation','ナビゲーションを展開'],
+  '全部状态':['All statuses','すべてのステータス'],
+  '全部评分':['All ratings','すべての評価'],
+  '开始日期':['From','開始日'],
+  '结束日期':['To','終了日'],
+  '搜索订单':['Search orders','注文を検索'],
+  '搜索订单号或客户名称…':['Search order ID or customer…','注文番号または購入者で検索…'],
+  '搜索评价':['Search reviews','レビューを検索'],
+  '搜索商品、买家或评价…':['Search product, customer or review…','商品・購入者・レビューを検索…'],
+  '搜索售后':['Search returns','返品を検索'],
+  '搜索售后单号或订单号…':['Search return case or order ID…','返品受付番号または注文番号で検索…'],
+  '搜索运行记录':['Search runs','実行記録を検索'],
+  '搜索运行编号…':['Search run ID…','実行 ID を検索…'],
+  '没有匹配记录':['No matching records','一致する記録がありません'],
+  '售后单号':['Return case ID','返品受付番号'],
+  '尚未填写':['Not provided','未入力'],
   '暂停商品漂浮':['Pause floating products','商品の動きを一時停止'],
   '继续商品漂浮':['Resume floating products','商品の動きを再開'],
   '暂停商品展示':['Pause product showcase','商品ショーケースを一時停止'],
@@ -285,6 +315,7 @@ function applyLocale() {
   document.documentElement.lang={zh:'zh-CN',en:'en',ja:'ja'}[state.lang];
   document.title=state.view==='auth'?`${t(location.hash==='#auth/register'?'注册':'登录')} · AtlasCart`:`AtlasCart · ${t('跨境好物')}`;
   $('#region-select').value=state.region;
+  $$('[data-market-option]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.marketOption===state.region)));
   localizePage();
   $$('.chat-time').forEach(time=>setChatTime(time.parentElement,time.dateTime));
 }

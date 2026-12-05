@@ -163,7 +163,7 @@ function contrastRatio(first, second) {
     for(let attempt=0;attempt<100;attempt++){try{if((await fetch(api+'/health')).ok)break}catch{}await timeout(30)}
     browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE||chromium.executablePath()});
     const context=await browser.newContext();const page=await context.newPage();page.setDefaultTimeout(12000);const errors=[];
-    await context.route(/^https:\/\/fonts\.(?:googleapis|gstatic)\.com\//,route=>route.abort());
+    await context.route(/^https?:\/\/(?!127\.0\.0\.1:)/,route=>route.abort());
     page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/app.js',async route=>{const response=await route.fetch();await route.fulfill({response,body:(await response.text()).replace('http://127.0.0.1:8188/api/v1',api)})});
     await page.goto(url);
@@ -255,6 +255,8 @@ function contrastRatio(first, second) {
     await page.click('[data-carousel-index="0"]');
     await page.waitForFunction(()=>document.querySelector('.carousel-slide.active img')?.naturalWidth>=400);
     await headerFits();
+    assert.equal(await page.locator('#store-view .product-area .toolbar').count(),1);
+    assert.equal(await page.locator('[data-market-option="CN"]').getAttribute('aria-pressed'),'true');
     await screenshot('nebula-store-cn-desktop');
     await page.setViewportSize({width:390,height:844});
     await noPageOverflow('CN storefront at 390px');
@@ -273,7 +275,7 @@ function contrastRatio(first, second) {
     assert.equal(await visible('[data-view="orders"]'),false);
     assert.equal(await page.locator('input[name="category"]').count(),25);
     assert.equal(await page.locator('.topbar #region-select').count(),1);
-    await page.selectOption('#region-select','US');
+    await page.click('[data-market-option="US"]');
     await page.waitForFunction(()=>state.products.length===54&&state.products.every(p=>p.currency==='USD')&&!document.querySelector('#region-select').disabled);
     assert.equal(await bodyState('market'),'US');
     await page.waitForFunction(()=>{
@@ -313,33 +315,19 @@ function contrastRatio(first, second) {
     await screenshot('review-auth-register-slider');
     await page.fill('#auth-form [name="email"]','keep-on-language-change@example.com');
     assert.equal(await bodyState('view'),'auth');
-    await page.waitForFunction(()=>document.querySelectorAll('.auth-product-thumb img').length===12&&[...document.querySelectorAll('.auth-product-thumb img')].every(image=>image.complete&&image.naturalWidth>0));
-    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0]?.playState==='running'));
-    const lanePositions=()=>page.locator('.auth-ribbon-track .auth-ribbon-set:first-child').evaluateAll(elements=>elements.map(element=>element.getBoundingClientRect().x));
-    const initialPositions=await lanePositions();await timeout(300);const movedPositions=await lanePositions();
-    assert.ok(movedPositions[0]<initialPositions[0]-2&&movedPositions[1]>initialPositions[1]+2,'Opposing showcase lanes must glide continuously');
+    await page.waitForFunction(()=>document.querySelectorAll('.auth-product-thumb img').length===3&&[...document.querySelectorAll('.auth-product-thumb img')].every(image=>image.complete&&image.naturalWidth>0));
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-product-card')].every(element=>element.getAnimations()[0]?.playState==='running'));
+    const artTransforms=()=>page.locator('.auth-product-card').evaluateAll(elements=>elements.map(element=>getComputedStyle(element).transform));
+    const initialPositions=await artTransforms();await timeout(300);
+    assert.notDeepEqual(await artTransforms(),initialPositions,'The three product panels must float while auth is active');
     await page.click('#auth-motion-toggle');assert.equal(await page.locator('#auth-motion-toggle').getAttribute('aria-pressed'),'true');
     assert.equal(await nebula.locator('span').first().evaluate(el=>getComputedStyle(el).animationPlayState),'paused');
-    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations().every(animation=>animation.playState==='paused'&&!animation.pending)));
-    const pausedPositions=await lanePositions();await timeout(150);assert.deepEqual(await lanePositions(),pausedPositions);
-    const seamlessLoops=await page.locator('.auth-ribbon-track').evaluateAll(async tracks=>{
-      const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve)),results=[];
-      for(const [index,track] of tracks.entries()){
-        const animation=track.getAnimations()[0],duration=animation.effect.getTiming().duration;
-        const firstSet=track.children[0],secondSet=track.children[1],reverse=index%2===1;
-        animation.currentTime=0;await frame();
-        const startX=(reverse?secondSet:firstSet).getBoundingClientRect().x;
-        animation.currentTime=duration-1;await frame();
-        const endX=(reverse?firstSet:secondSet).getBoundingClientRect().x;
-        results.push(Math.abs(endX-startX)<1.5);
-      }
-      return results;
-    });
-    assert.ok(seamlessLoops.every(Boolean),'Showcase ribbon wrap-around must align seamlessly with zero jump');
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-product-card')].every(element=>element.getAnimations().every(animation=>animation.playState==='paused'&&!animation.pending)));
+    const pausedPositions=await artTransforms();await timeout(150);assert.deepEqual(await artTransforms(),pausedPositions);
     await page.emulateMedia({reducedMotion:'reduce'});
     await page.waitForFunction(()=>document.querySelector('#auth-motion-toggle').disabled);
     await checkAuthSlider('register',true);
-    assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations()[0].playState==='paused')),true);
+    assert.equal(await page.locator('.auth-product-card').evaluateAll(elements=>elements.every(element=>element.getAnimations()[0].playState==='paused')),true);
     await page.emulateMedia({reducedMotion:'no-preference'});
     await page.waitForFunction(()=>!document.querySelector('#auth-motion-toggle').disabled);
     await page.click('#auth-motion-toggle');
@@ -356,7 +344,7 @@ function contrastRatio(first, second) {
     await page.setViewportSize({width:390,height:844});await authBrandFits();await screenshot('auth-japanese-mobile');
     await page.setViewportSize({width:320,height:760});await authBrandFits();await screenshot('auth-japanese-320');
     assert.equal(await page.locator('.auth-showcase-stage').evaluate(stage=>{const box=stage.getBoundingClientRect(),story=stage.closest('.auth-story').getBoundingClientRect();return box.left>=story.left-1&&box.right<=story.right+1&&box.bottom<=story.bottom+1}),true);
-    assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations().length===1)),true,'Resizing must retain exactly one animation per showcase lane');
+    assert.equal(await page.locator('.auth-product-card').evaluateAll(elements=>elements.every(element=>element.getAnimations().length===1)),true,'Resizing must retain one animation per product');
     assert.equal(await page.locator('#auth-form input:not([type="hidden"])').evaluateAll(inputs=>inputs.every(input=>{const box=input.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth})),true);
     await page.emulateMedia({reducedMotion:'reduce'});
     await page.locator('#auth-login-tab').press('Space');
@@ -367,8 +355,7 @@ function contrastRatio(first, second) {
     await page.selectOption('#region-select','CN');
     await page.waitForFunction(()=>state.lang==='zh'&&!document.querySelector('#region-select').disabled);
     await page.click('#auth-cancel');await page.setViewportSize({width:1280,height:720});
-    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0].playState==='paused'));
-    assert.equal(await page.locator('.auth-ribbon-track').evaluateAll(elements=>elements.every(element=>element.getAnimations()[0].playState==='paused')),true);
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-product-card')].every(element=>element.getAnimations()[0].playState==='paused'));
     await page.waitForSelector('.carousel-slide.active img');
     assert.equal(await page.locator('.carousel-slide').count(),5);
     assert.equal(new Set(await page.locator('[data-carousel-product]').evaluateAll(items=>items.map(item=>item.dataset.carouselProduct))).size,5);
@@ -401,7 +388,7 @@ function contrastRatio(first, second) {
     await page.locator('.carousel-slide.active').click();await page.waitForSelector('#gallery-main');await page.click('#detail-close');
     await page.click('#clear-filter');await page.waitForFunction(()=>state.products.length===54);
     await page.click('[data-add="1"]');await page.waitForSelector('#auth-form');
-    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-ribbon-track')].every(element=>element.getAnimations()[0].playState==='running'));
+    await page.waitForFunction(()=>[...document.querySelectorAll('.auth-product-card')].every(element=>element.getAnimations()[0].playState==='running'));
     assert.equal(await page.evaluate(()=>state.cart.length),0);
     assert.equal(await page.locator('#checkout-form').count(),0);
     assert.equal(new URL(page.url()).hash,'#auth/login');
@@ -569,7 +556,7 @@ function contrastRatio(first, second) {
       assert.equal(await link.getAttribute('href'),`/#product/${id}`);
       const title=await link.innerText();
       await link.click();await page.waitForSelector('.product-detail-facts');
-      assert.equal(new URL(page.url()).hash,`#product/${id}`);
+      await page.waitForURL(`**/#product/${id}`);
       assert.equal(await page.locator('#modal-content h2').innerText(),title);
       await page.click('#detail-close');
       await page.click('#open-guide');
@@ -666,6 +653,9 @@ function contrastRatio(first, second) {
     await page.click('[data-favorite="54"]');await page.waitForFunction(()=>state.favorites.length===2);
     await page.click('[data-view="favorites"]');await page.waitForSelector('#favorites-list .product-card');
     assert.equal(await page.locator('#favorites-list .product-card').count(),2);
+    await page.waitForURL('**/#favorites');
+    assert.equal(await page.locator('#favorite-count').innerText(),'2');
+    assert.equal(await page.locator('#favorites-list [data-open-product]').count(),0);
     const favoritePlaceholder=page.locator('#favorites-list .product-placeholder');
     await favoritePlaceholder.waitFor({state:'visible'});
     const [glyph,glyphColor,imageWell]=await favoritePlaceholder.evaluate(node=>[
@@ -679,6 +669,7 @@ function contrastRatio(first, second) {
     await page.click('#favorites-view [data-view="store"]');await page.click('[data-add="1"]');await page.click('#open-cart');await page.click('#checkout-cart');
     await page.fill('#checkout-form [name="address"]','江西省赣州市南康区东山镇');await page.click('#checkout-form .primary-btn');
     await page.waitForSelector('#orders-list .order-card');const orderId=await page.locator('#orders-list h3').first().innerText();
+    await page.waitForSelector('.order-card .order-items img');await screenshot('ojo-orders-desktop');
     assert.equal((await page.evaluate(id=>api(`/store/orders/${id}/map`),orderId)).data.polyline.length,1);
     await page.click(`[data-support="${orderId}"]`);await page.waitForFunction(()=>!state.chatBusy);
     assert.match(await page.locator('#support-messages .assistant').last().innerText(),/已付款/);
@@ -733,6 +724,10 @@ function contrastRatio(first, second) {
     await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('#nebula-backdrop')).opacity)<.4);
     await screenshot('nebula-merchant-overview-desktop');
     assert.equal(await page.locator('[data-merchant-nav]').count(),8);
+    await page.locator('#merchant-nav-toggle').press('Enter');
+    assert.equal(await page.locator('#merchant-nav-toggle').getAttribute('aria-expanded'),'false');
+    await page.locator('#merchant-nav-toggle').press('Enter');
+    assert.equal(await page.locator('#merchant-nav-toggle').getAttribute('aria-expanded'),'true');
     for(const name of ['products','orders','reviews','returns','agents','listing','overview']){
       await page.click(`[data-merchant-nav="${name}"]`);
       await page.waitForFunction(name=>state.merchantPage===name,name);
@@ -741,6 +736,13 @@ function contrastRatio(first, second) {
       assert.equal(await page.locator(`[data-merchant-nav="${name}"]`).getAttribute('aria-current'),'page');
       if(name!=='overview')await screenshot(`nebula-merchant-${name}-desktop`);
     }
+    await page.click('[data-merchant-nav="orders"]');
+    const orderSearch=page.locator('[data-table-controls="merchant-orders"] [data-record-query]');
+    await orderSearch.fill('no matching order');
+    await page.waitForSelector('#merchant-orders .record-empty');
+    await orderSearch.fill(orderId);
+    assert.equal(await page.locator('#merchant-orders [data-record]:visible').count(),1);
+    await orderSearch.clear();
     await page.setViewportSize({width:390,height:844});
     for(const [region,width] of [['CN',390],['US',390],['JP',320]]){
       await page.setViewportSize({width,height:844});
@@ -870,6 +872,7 @@ function contrastRatio(first, second) {
     assert.match(await page.locator('.order-review').innerText(),/<script>/);assert.equal(await page.evaluate(()=>window.__xss),undefined);
     await logout();await login('merchant@example.com','merchant1234','merchant');await page.click('[data-view="merchant"]');await page.click('[data-merchant-nav="reviews"]');await page.waitForSelector('[data-review-reply]');
     await page.click(`[data-review-reply="${orderId}"]`);await page.fill('#review-reply-form textarea','感谢评价，欢迎再次选购。');await page.click('#review-reply-form .primary-btn');await page.waitForSelector('#merchant-reviews .review-reply');
+    await screenshot('ojo-merchant-reviews-replied-desktop');
     await page.click(`[data-review-detail="${orderId}"]`);
     assert.match(await page.locator('.detail-fields').innerText(),/感谢评价/);
     assert.match(await page.locator('.detail-fields').innerText(),/<script>/);
@@ -878,6 +881,8 @@ function contrastRatio(first, second) {
     await logout();await login('demo@example.com','demo1234');await page.click('[data-view="orders"]');await page.waitForSelector('#orders-list .review-reply');
     assert.match(await page.locator('#orders-list .review-reply').innerText(),/感谢评价/);
     await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady&&state.favorites.length===1);
+    await page.waitForSelector('#orders-view.active-view .order-card');
+    await page.click('.main-nav [data-view="store"]');
     assert.equal(await page.locator('[data-history-query]').count(),7);
     await page.click('#clear-search-history');await page.waitForFunction(()=>state.searchHistory.length===0);
     await page.reload();await page.waitForFunction(()=>state.user?.email==='demo@example.com'&&state.memoryReady);
@@ -986,6 +991,9 @@ function contrastRatio(first, second) {
     assert.equal(await page.inputValue('#catalog-form [name="description_en"]'),'A product description to validate uploaded images.');
     await page.click('#catalog-cancel');
     await page.click('[data-merchant-nav="listing"]');await page.click('#open-listing');
+    await page.fill('#listing-form [name="title"]','轻量防水旅行背包 Pro');
+    await page.fill('#listing-form [name="price_cny"]','29900');
+    await page.fill('#listing-form [name="stock"]','50');
     await dropImages('#listing-form',uploads);
     assert.equal(await page.locator('#listing-form .image-preview').count(),3);
     await page.setViewportSize({width:390,height:844});await screenshot('upload-mobile');
@@ -993,6 +1001,7 @@ function contrastRatio(first, second) {
     await page.setViewportSize({width:1280,height:720});
     await page.click('#listing-form .primary-btn');await page.waitForSelector('[data-draft-copy]');
     const copyForm=page.locator('[data-draft-copy]').first();
+    assert.equal(await copyForm.locator('fieldset').count(),3);
     assert.equal(await copyForm.locator('[name="title_en"]').inputValue(),'Browser test item');
     assert.match(await copyForm.locator('[name="description_ja"]').inputValue(),/越境商品/);
     await copyForm.locator('[name="description_en"]').fill('Reviewed English copy from the merchant before publication.');
@@ -1051,7 +1060,7 @@ function contrastRatio(first, second) {
     assert.match(await refundedOrder.locator('.return-progress').innerText(),/已退款/);
     assert.doesNotMatch(await refundedOrder.locator('.return-progress').innerText(),/已拒绝/);
     await screenshot('consumer-refunded-mobile');
-    await page.click('[data-view="store"]');await page.setViewportSize({width:1280,height:800});
+    await page.click('.main-nav [data-view="store"]');await page.setViewportSize({width:1280,height:800});
     await page.fill('#search-input','没有匹配的快捷问题测试');await page.click('#search-btn');
     await page.waitForFunction(()=>!state.products.length);
     let {data:list,reply:listReply}=await guideTurn('罗列所有三百快以下的东西');

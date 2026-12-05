@@ -3,12 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0b0a14" />
+  <meta name="theme-color" content="#070913" />
   <title>AtlasCart · 智能跨境商城</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/atlas.css" />
 </head>
 <body data-market="CN" data-view="store" data-agent-state="closed" data-motion="running">
 <div id="nebula-backdrop" aria-hidden="true">
@@ -16,14 +14,14 @@
 </div>
 <div id="app">
   <header class="topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true"><i data-lucide="sparkles"></i></span><span>AtlasCart</span><small>AGENT COMMERCE</small></div>
+    <button class="brand brand-home" type="button" data-view="store"><span class="brand-mark" aria-hidden="true"><i data-lucide="sparkles"></i></span><span>AtlasCart</span></button>
     <nav class="main-nav" aria-label="主导航">
       <button class="nav-btn active" data-view="store">发现商品</button>
       <button class="nav-btn consumer-only hidden" data-view="orders">我的订单</button>
       <button class="nav-btn consumer-only hidden" data-view="favorites">我的收藏</button>
       <button class="nav-btn hidden" data-view="merchant">商家工作台</button>
     </nav>
-    <label class="market-select"><i data-lucide="globe-2"></i><span class="sr-only">目的地</span><select id="region-select" aria-label="目的地"><option value="CN">中国大陆 · CNY</option><option value="US">美国 · USD</option><option value="JP">日本 · JPY</option></select></label>
+    <div class="market-select"><i data-lucide="globe-2"></i><select id="region-select" aria-label="目的地"><option value="CN">中国大陆 · CNY</option><option value="US">美国 · USD</option><option value="JP">日本 · JPY</option></select><div class="market-segments" role="group" aria-label="目的地"><button type="button" data-market-option="CN" aria-pressed="true" title="中国大陆">CN</button><button type="button" data-market-option="US" aria-pressed="false" title="美国">US</button><button type="button" data-market-option="JP" aria-pressed="false" title="日本">JP</button></div></div>
     <div class="top-actions"><button class="auth-btn auth-login" id="login-button">登录</button><button class="auth-btn auth-register" id="register-button">注册</button><button class="icon-btn" id="open-cart" title="查看购物车" aria-label="查看购物车"><i data-lucide="shopping-cart"></i><span id="cart-count">0</span></button><button class="icon-btn" id="open-guide" title="打开商品导购" aria-label="打开商品导购"><i data-lucide="sparkles"></i><span>商品导购</span></button><button class="icon-btn" id="open-support" title="打开售后客服" aria-label="打开售后客服"><i data-lucide="headset"></i><span>售后客服</span></button><button class="avatar hidden" id="user-avatar" title="查看账号">D</button></div>
   </header>
   <main>
@@ -73,77 +71,11 @@
             <p class="auth-tagline">把世界的好物，带进你的日常。</p>
           </div>
           <div class="auth-art">
-            <div class="auth-vitrine" aria-hidden="true">
-              <div class="auth-ring auth-ring-outer"></div>
-              <div class="auth-ring auth-ring-inner"></div>
-            </div>
             <div class="auth-showcase-stage" aria-hidden="true">
-              <div class="auth-ribbon" data-auth-lane="0">
-                <div class="auth-ribbon-track">
-                  <div class="auth-ribbon-set">
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/backpack.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">CN → JP</span><b>轻量防水背包</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/headphones.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">AI 精选</span><b>降噪蓝牙耳机</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/coffee.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">CN → US</span><b>便携咖啡滤杯</b></div>
-                    </div>
-                  </div>
-                  <div class="auth-ribbon-set" aria-hidden="true">
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/backpack.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">CN → JP</span><b>轻量防水背包</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/headphones.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">AI 精选</span><b>降噪蓝牙耳机</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/coffee.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">CN → US</span><b>便携咖啡滤杯</b></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <div class="auth-ribbon auth-ribbon-secondary" data-auth-lane="1">
-                <div class="auth-ribbon-track">
-                  <div class="auth-ribbon-set">
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/crossbody.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">海外直邮</span><b>复古斜挎包</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/earrings.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">三语认证</span><b>简约几何耳饰</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/bottle.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">热销好物</span><b>户外运动水壶</b></div>
-                    </div>
-                  </div>
-                  <div class="auth-ribbon-set" aria-hidden="true">
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/crossbody.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">海外直邮</span><b>复古斜挎包</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/earrings.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">三语认证</span><b>简约几何耳饰</b></div>
-                    </div>
-                    <div class="auth-product-card">
-                      <div class="auth-product-thumb"><img src="/assets/auth/bottle.webp" width="420" height="420" alt="" decoding="async" draggable="false"></div>
-                      <div class="auth-product-meta"><span class="auth-product-tag">热销好物</span><b>户外运动水壶</b></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <div class="auth-product-card"><div class="auth-product-thumb"><img src="/assets/auth/headphones.webp" width="420" height="420" alt="" decoding="async"></div><div class="auth-product-meta"><b>降噪蓝牙耳机</b></div></div>
+              <div class="auth-product-card"><div class="auth-product-thumb"><img src="/assets/auth/backpack.webp" width="420" height="420" alt="" decoding="async"></div><div class="auth-product-meta"><b>轻量防水背包</b></div></div>
+              <div class="auth-product-card"><div class="auth-product-thumb"><img src="/assets/auth/coffee.webp" width="420" height="420" alt="" decoding="async"></div><div class="auth-product-meta"><b>便携咖啡滤杯</b></div></div>
             </div>
-            <div class="auth-stamp" aria-hidden="true"><i data-lucide="plane-takeoff"></i><span>AGENT<br>DIRECT</span><small>CN · US · JP</small></div>
             <div class="auth-art-caption"><span>01 /</span><span>日常好物，即刻启程。</span><button id="auth-motion-toggle" class="symbol-btn" title="暂停商品漂浮" aria-label="暂停商品漂浮" aria-pressed="false"><i data-lucide="pause"></i></button></div>
           </div>
           <div class="auth-agent-feed" aria-label="Atlas Agent 能力预览">
@@ -184,20 +116,17 @@
       <div class="hero">
         <div class="hero-inner">
           <div class="hero-copy">
-            <span class="eyebrow"><i class="hero-live-dot"></i><span>ATLAS AGENT COMMERCE · 全球实时汇率与税费直算</span></span>
-            <h1>把世界的好物，带进你的日常</h1>
+            <h1><span>探索全球好物，</span><strong>一触即达</strong></h1>
             <div class="hero-search"><i data-lucide="search" class="hero-search-icon"></i><input id="search-input" aria-label="搜索" placeholder="试试：适合日本短途旅行的轻量背包" /><button id="search-btn">搜索</button></div>
-            <div class="quick-tags"><button data-q="旅行">旅行好物</button><button data-q="耳机">降噪耳机</button><button data-q="便携">轻便出行</button><button data-q="咖啡">户外咖啡</button></div>
+            <div class="quick-tags"><span>热门标签：</span><button data-q="旅行">旅行好物</button><button data-q="耳机">降噪耳机</button><button data-q="便携">轻便出行</button><button data-q="咖啡">户外咖啡</button></div>
             <div id="search-history" class="search-history hidden"></div>
           </div>
           <div class="hero-agent-dock">
             <button type="button" class="hero-dock-card hero-dock-action" id="hero-open-guide">
               <div class="hero-dock-head"><span class="hero-dock-icon"><i data-lucide="sparkles"></i></span><b>AI 智能导购</b><span class="hero-dock-cta">立即咨询</span></div>
-              <p>按预算、目的地与出行场景秒级匹配好物</p>
             </button>
             <div class="hero-dock-card">
-              <div class="hero-dock-head"><span class="hero-dock-icon hero-dock-icon-alt"><i data-lucide="globe-2"></i></span><b>跨境直邮保障</b></div>
-              <p>CN / US / JP 三语切换 · 到手价含税估算 · 5–8 天直达</p>
+              <div class="hero-dock-head"><span class="hero-dock-icon hero-dock-icon-alt"><i data-lucide="globe-2"></i></span><b>跨境配送</b><span class="hero-dock-cta">CN · US · JP</span></div>
             </div>
           </div>
         </div>
@@ -211,16 +140,20 @@
           <button id="carousel-pause" class="symbol-btn" title="暂停轮播" aria-label="暂停轮播"><i data-lucide="pause"></i></button>
         </div></div>
       </section>
-      <div class="toolbar"><div><span class="section-kicker">EXPLORE COLLECTION</span><h2><span data-i18n-heading>为你精选</span> <span id="product-count">0</span> <span data-i18n-unit>件</span></h2></div><div class="toolbar-actions"><label>排序 <select id="sort-select"><option value="featured">最新上架</option><option value="personalized">个性推荐</option><option value="rating">评分最高</option><option value="price_asc">价格最低</option></select></label><div class="view-toggle"><button class="selected" data-layout="grid" title="网格视图"><i data-lucide="layout-grid"></i></button><button data-layout="list" title="列表视图"><i data-lucide="list"></i></button></div></div></div>
-      <div class="content-grid"><aside class="filter-panel"><div class="filter-heading"><b>筛选</b><button id="clear-filter">清除</button></div><div class="filter-group"><span>商品分类</span><label><input type="radio" name="category" value="" checked> 全部商品</label><label><input type="radio" name="category" value="女装"> 女装</label><label><input type="radio" name="category" value="男装"> 男装</label><label><input type="radio" name="category" value="鞋靴"> 鞋靴</label><label><input type="radio" name="category" value="箱包"> 箱包</label><label><input type="radio" name="category" value="美妆个护"> 美妆个护</label><label><input type="radio" name="category" value="手机数码"> 手机数码</label><label><input type="radio" name="category" value="家用电器"> 家用电器</label><label><input type="radio" name="category" value="家居家装"> 家居家装</label><label><input type="radio" name="category" value="食品生鲜"> 食品生鲜</label><label><input type="radio" name="category" value="母婴用品"> 母婴用品</label><label><input type="radio" name="category" value="运动户外"> 运动户外</label><label><input type="radio" name="category" value="旅行装备"> 旅行装备</label><label><input type="radio" name="category" value="数码配件"> 数码配件</label><label><input type="radio" name="category" value="户外生活"> 户外生活</label><label><input type="radio" name="category" value="图书文娱"> 图书文娱</label><label><input type="radio" name="category" value="汽车用品"> 汽车用品</label></div><div class="filter-group"><span>服务保障</span><label><input type="checkbox" checked> 有库存</label><label><input type="checkbox"> 7 天无理由</label><label><input type="checkbox"> 快速发货</label></div><div class="tip-box"><span>✦</span><b>不确定买哪款？</b><small>让导购替你比较</small><button id="tip-guide">开始对话 →</button></div></aside><section class="product-area"><div id="product-grid" class="product-grid"></div><div id="empty-state" class="empty-state hidden">没有找到匹配商品，换个关键词试试。</div></section></div>
+      <div class="content-grid"><aside class="filter-panel"><div class="filter-heading"><b>商品分类</b><button id="clear-filter">清除</button></div><div class="filter-group"><label><input type="radio" name="category" value="" checked> 全部商品</label></div><div class="filter-extras"><label><input type="checkbox" id="in-stock-only"> 有库存</label><button id="tip-guide" class="outline-btn"><i data-lucide="sparkles"></i>商品导购</button></div></aside>
+        <section class="product-area">
+          <div class="toolbar"><div><span class="section-kicker">EXPLORE COLLECTION</span><h2><span data-i18n-heading>为你精选</span> <span id="product-count">0</span> <span data-i18n-unit>件</span></h2></div><div class="toolbar-actions"><label>排序 <select id="sort-select"><option value="featured">最新上架</option><option value="personalized">个性推荐</option><option value="rating">评分最高</option><option value="price_asc">价格最低</option></select></label><div class="view-toggle"><button class="selected" data-layout="grid" title="网格视图" aria-label="网格视图" aria-pressed="true"><i data-lucide="layout-grid"></i></button><button data-layout="list" title="列表视图" aria-label="列表视图" aria-pressed="false"><i data-lucide="list"></i></button></div></div></div>
+          <div id="product-grid" class="product-grid"></div><div id="empty-state" class="empty-state hidden">没有找到匹配商品，换个关键词试试。</div>
+        </section>
+      </div>
     </section>
-    <section id="orders-view" class="view"><div class="page-heading"><div><span class="section-kicker">YOUR JOURNEY</span><h1>我的订单</h1><p>每一次出发，都有清晰的进度。</p></div><button class="outline-btn" data-view="store">继续购物</button></div><div id="orders-list" class="orders-list"></div></section>
-    <section id="favorites-view" class="view"><div class="page-heading"><div><span class="section-kicker">YOUR COLLECTION</span><h1>我的收藏</h1><p>把喜欢的商品留在这里。</p></div><button class="outline-btn" data-view="store">继续购物</button></div><div id="favorites-list" class="product-grid"></div></section>
+    <section id="orders-view" class="view"><div class="page-heading"><h1>我的订单</h1><button class="outline-btn" data-view="store">继续购物</button></div><div id="orders-list" class="orders-list"></div></section>
+    <section id="favorites-view" class="view"><div class="page-heading"><div><h1>我的收藏</h1><p><span id="favorite-count">0</span> <span>件商品</span></p></div><button class="outline-btn" data-view="store">继续购物</button></div><div id="favorites-list" class="product-grid"></div></section>
     <section id="merchant-view" class="view">
       <div class="workbench-shell">
         <aside class="workbench-sidebar">
-          <h2>商家工作台</h2>
-          <nav aria-label="工作台功能导航">
+          <h2><i data-lucide="sparkles" aria-hidden="true"></i><span>Merchant Studio</span></h2>
+          <nav id="workbench-nav" aria-label="工作台功能导航">
             <a href="#merchant/overview" data-merchant-nav="overview"><i data-lucide="layout-dashboard"></i>工作台概览</a>
             <a href="#merchant/products" data-merchant-nav="products"><i data-lucide="package"></i>商品目录</a>
             <a href="#merchant/data" data-merchant-nav="data"><i data-lucide="chart-no-axes-combined"></i>商品数据</a>
@@ -230,6 +163,7 @@
             <a href="#merchant/agents" data-merchant-nav="agents"><i data-lucide="bot"></i>Agent 运行</a>
             <a href="#merchant/listing" data-merchant-nav="listing"><i data-lucide="sparkles"></i>商品上架管家</a>
           </nav>
+          <button class="symbol-btn rail-toggle" id="merchant-nav-toggle" type="button" title="折叠导航" aria-label="折叠导航" aria-expanded="true" aria-controls="workbench-nav"><i data-lucide="panel-left-close"></i></button>
         </aside>
         <div class="workbench-content">
           <div class="merchant-head"><div><span class="section-kicker">MERCHANT STUDIO</span><h1 id="merchant-page-title">工作台概览</h1></div><button class="symbol-btn" id="refresh-merchant" title="刷新工作台" aria-label="刷新工作台"><i data-lucide="refresh-cw"></i></button></div>
@@ -238,12 +172,11 @@
             <section class="panel"><div class="panel-head"><h3>区域表现</h3></div><div id="analytics" class="analytics"></div></section>
           </section>
           <section data-merchant-page="products" class="panel catalog-panel hidden">
-            <div class="panel-head"><div><h3>商品目录</h3><small id="catalog-summary">价格、库存和发布状态</small></div><button class="primary-btn" id="catalog-add"><i data-lucide="plus"></i>新增商品</button></div>
-            <div class="catalog-toolbar"><input id="catalog-search" aria-label="搜索商品目录" placeholder="搜索标题或描述…"><select id="catalog-status" aria-label="商品状态"><option value="">全部在售与草稿</option><option value="ACTIVE">已上架</option><option value="DRAFT">草稿 / 已下架</option><option value="DELETED">回收站</option></select><span id="catalog-counts" class="catalog-counts"></span></div>
+            <div class="catalog-toolbar"><input id="catalog-search" aria-label="搜索商品目录" placeholder="搜索标题或描述…"><select id="catalog-status" class="segmented-source" aria-label="商品状态"><option value="">全部在售与草稿</option><option value="ACTIVE">已上架</option><option value="DRAFT">草稿 / 已下架</option><option value="DELETED">回收站</option></select><div class="segments" data-segments="catalog-status" role="group" aria-label="商品状态"></div><button class="primary-btn" id="catalog-add"><i data-lucide="plus"></i>新增商品</button><span id="catalog-counts" class="catalog-counts"></span></div>
             <div class="catalog-table-wrap"><table class="catalog-table"><thead><tr><th>商品</th><th>收藏用户</th><th>状态</th><th>价格</th><th>库存</th><th>操作</th></tr></thead><tbody id="catalog-body"></tbody></table></div>
           </section>
           <section data-merchant-page="data" class="hidden">
-            <div class="data-toolbar"><label>统计指标 <select id="product-data-metric"><option value="count">商品数量</option><option value="stock">库存数量</option><option value="favorite_users">商品收藏人数</option></select></label><div class="chart-view-toggle" role="group" aria-label="商品数据视图">
+            <div class="data-toolbar"><select id="product-data-metric" class="segmented-source" aria-label="统计指标"><option value="count">商品数量</option><option value="stock">库存数量</option><option value="favorite_users">商品收藏人数</option></select><div class="segments" data-segments="product-data-metric" role="group" aria-label="统计指标"></div><div class="chart-view-toggle" role="group" aria-label="商品数据视图">
               <button data-chart-view="bar" aria-pressed="true" title="平面图"><i data-lucide="chart-column"></i>平面图</button>
               <button data-chart-view="donut" aria-pressed="false" title="环状图"><i data-lucide="chart-pie"></i>环状图</button>
             </div></div>
@@ -251,13 +184,27 @@
             <p id="product-data-empty" class="empty-state hidden">暂无可统计的商品数据</p>
             <div class="data-table-wrap"><table class="data-table"><thead><tr><th>商品类目</th><th>商品数量</th><th>库存数量</th><th>商品收藏人数</th></tr></thead><tbody id="product-data-summary"></tbody></table></div>
           </section>
-          <section data-merchant-page="orders" class="panel hidden"><div class="panel-head"><h3>订单处理</h3></div><div id="merchant-orders" class="merchant-orders"></div></section>
-          <section data-merchant-page="reviews" class="panel reviews-panel hidden"><div class="panel-head"><h3>用户评价</h3></div><div id="merchant-reviews" class="merchant-list"><small>暂无用户评价</small></div></section>
-          <section data-merchant-page="returns" class="panel hidden"><div class="panel-head"><h3>售后处理</h3></div><div id="merchant-returns" class="merchant-list"><small>暂无待处理售后</small></div></section>
-          <section data-merchant-page="agents" class="panel hidden"><div class="panel-head"><h3>Agent 运行记录</h3></div><div id="agent-metrics" class="agent-metrics"></div><div id="agent-runs" class="merchant-list"><small>暂无运行记录</small></div></section>
+          <section data-merchant-page="orders" class="hidden">
+            <div class="record-toolbar" data-table-controls="merchant-orders"><input type="search" data-record-query placeholder="搜索订单号或客户名称…" aria-label="搜索订单"><select data-record-status aria-label="订单状态"><option value="">全部状态</option><option value="PAID">已付款</option><option value="SHIPPED">运输中</option><option value="COMPLETED">已完成</option><option value="REFUNDED">已退款</option></select><label>开始日期 <input type="date" data-record-from></label><label>结束日期 <input type="date" data-record-to></label></div>
+            <div id="merchant-orders" class="record-region"></div>
+          </section>
+          <section data-merchant-page="reviews" class="hidden">
+            <div class="record-toolbar" data-table-controls="merchant-reviews"><input type="search" data-record-query placeholder="搜索商品、买家或评价…" aria-label="搜索评价"><select data-record-status aria-label="评分"><option value="">全部评分</option><option value="5">★★★★★</option><option value="4">★★★★</option><option value="3">★★★</option><option value="2">★★</option><option value="1">★</option></select></div>
+            <div id="merchant-reviews" class="record-region"></div>
+          </section>
+          <section data-merchant-page="returns" class="hidden">
+            <div class="record-toolbar" data-table-controls="merchant-returns"><input type="search" data-record-query placeholder="搜索售后单号或订单号…" aria-label="搜索售后"><select data-record-status aria-label="售后状态"><option value="">全部状态</option><option value="REQUESTED">待审核</option><option value="APPROVED">审核通过，待退款</option><option value="REFUNDED">已退款</option><option value="REJECTED">已拒绝</option></select></div>
+            <div id="merchant-returns" class="record-region"></div>
+          </section>
+          <section data-merchant-page="agents" class="hidden">
+            <div id="agent-metrics" class="agent-metrics"></div>
+            <div class="record-toolbar" data-table-controls="agent-runs"><h2>Agent 运行记录</h2><input type="search" data-record-query placeholder="搜索运行编号…" aria-label="搜索运行记录"></div>
+            <div id="agent-runs" class="record-region"></div>
+          </section>
           <section data-merchant-page="listing" class="panel listing-panel hidden">
-            <div class="panel-head"><h3>商品上架管家</h3><button class="primary-btn" id="open-listing"><i data-lucide="plus"></i>AI 商品上架</button></div>
-            <div class="listing-flow"><div class="flow-step done"><b>01</b><span>中文资料</span></div><div class="flow-line"></div><div class="flow-step active"><b>02</b><span>多语言草稿</span></div><div class="flow-line"></div><div class="flow-step"><b>03</b><span>审核发布</span></div></div><div id="listing-result" class="listing-result hidden"></div>
+            <div class="panel-head"><button class="primary-btn" id="open-listing"><i data-lucide="plus"></i>AI 商品上架</button></div>
+            <div class="listing-flow"><div class="flow-step active"><b>01</b><span>中文资料</span></div><div class="flow-line"></div><div class="flow-step"><b>02</b><span>多语言草稿</span></div><div class="flow-line"></div><div class="flow-step"><b>03</b><span>审核发布</span></div></div>
+            <div id="listing-entry"></div><div id="listing-result" class="listing-result hidden"></div>
           </section>
         </div>
       </div>
@@ -265,7 +212,8 @@
   </main>
   <div id="guide-drawer" class="drawer" role="complementary" aria-labelledby="chat-title" inert><div class="drawer-head"><div><span class="agent-avatar" aria-hidden="true"><i data-lucide="sparkles"></i></span><div><b id="chat-title">Atlas 商品导购</b><small id="chat-subtitle">商品选购与预算建议</small></div></div><button class="close-btn" id="close-guide" aria-label="关闭客服"><i data-lucide="x"></i></button></div><div class="chat-channels" role="group" aria-label="客服类型"><button data-chat-channel="shopping" aria-pressed="true">商品导购</button><button data-chat-channel="support" aria-pressed="false">售后客服</button></div><div id="chat-messages" data-chat-messages="shopping" class="chat-messages"><div class="chat assistant">你好！告诉我你想买什么、预算多少、准备寄到哪里？</div></div><div id="support-messages" data-chat-messages="support" class="chat-messages hidden"><div class="chat assistant">你好！请提供平台订单号或完整运单号，我可以查询订单、物流与退货退款进度。</div></div><div id="chat-suggestions" class="suggestions"></div><form id="chat-form" class="chat-form"><input id="chat-input" placeholder="描述你的需求…" aria-label="客服消息" autocomplete="off"/><button aria-label="发送消息"><i data-lucide="arrow-up"></i></button></form></div>
   <div id="modal" class="modal hidden"><div class="modal-card" id="modal-content"></div></div>
-  <div id="toast" class="toast"></div>
+  <button id="guide-scrim" type="button" tabindex="-1" aria-hidden="true" hidden></button>
+  <div id="toast" class="toast" role="status"></div>
 </div>
 <script src="/vendor/lucide.min.js"></script>
 <script src="/vendor/echarts.min.js"></script>
