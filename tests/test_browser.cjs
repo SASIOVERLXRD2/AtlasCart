@@ -94,6 +94,8 @@ with tempfile.TemporaryDirectory() as directory:
   raw+=chunk(b'IDAT',zlib.compress((b'\\x00'+bytes(color)*16)*16))+chunk(b'IEND',b'')
   return 'data:image/png;base64,'+base64.b64encode(raw).decode()
  conn=api.db()
+ conn.execute("INSERT INTO users(id,email,password_hash,display_name,role,created_at) VALUES(?,?,?,?,?,?)",
+  ('USR-EMPTY-MERCHANT','empty-merchant@example.com',api.hash_password('empty1234'),'空目录商家','merchant',api.now()))
  conn.execute("UPDATE products SET title='耐热玻璃杯（旅行便携咖啡滤杯）' WHERE id=6")
  conn.executemany('UPDATE products SET price_cny=? WHERE id=?', [(25602,49),(25603,50),(25604,51)])
  # Synthetic Taobao snapshots exist only in the disposable test database.
@@ -170,6 +172,12 @@ function contrastRatio(first, second) {
     await page.waitForFunction(()=>state.products.length===54);
     const visible=async selector=>page.locator(selector).isVisible();
     const bodyState=name=>page.locator('body').getAttribute(`data-${name}`);
+    async function chooseMarket(region){
+      const select=page.locator('#region-select');
+      if(await select.isVisible())await select.selectOption(region);
+      else await page.locator(`[data-market-option="${region}"]`).press('Enter');
+      await page.waitForFunction(region=>state.region===region&&!document.querySelector('#region-select').disabled,region);
+    }
     async function noPageOverflow(label){
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`${label}: viewport overflows`);
     }
@@ -257,10 +265,26 @@ function contrastRatio(first, second) {
     await headerFits();
     assert.equal(await page.locator('#store-view .product-area .toolbar').count(),1);
     assert.equal(await page.locator('[data-market-option="CN"]').getAttribute('aria-pressed'),'true');
+    const marketControl=page.locator('.market-select');
+    assert.doesNotMatch(await marketControl.ariaSnapshot(),/combobox/);
+    await page.locator('.main-nav .nav-btn.active').focus();
+    const marketTabOrder=async steps=>{
+      const order=[];
+      for(let index=0;index<steps;index++){
+        await page.keyboard.press('Tab');
+        order.push(await page.evaluate(()=>document.activeElement.dataset.marketOption||document.activeElement.id));
+      }
+      return order;
+    };
+    assert.deepEqual(await marketTabOrder(4),['CN','US','JP','login-button']);
     await screenshot('nebula-store-cn-desktop');
     await page.setViewportSize({width:390,height:844});
     await noPageOverflow('CN storefront at 390px');
     await headerFits();
+    assert.match(await marketControl.ariaSnapshot(),/combobox "目的地"/);
+    assert.doesNotMatch(await marketControl.ariaSnapshot(),/button/);
+    await page.locator('.main-nav .nav-btn.active').focus();
+    assert.deepEqual(await marketTabOrder(2),['region-select','login-button']);
     await screenshot('nebula-store-cn-mobile');
     await page.setViewportSize({width:1280,height:720});
     await page.fill('#search-input','旅行背包');await page.keyboard.press('Enter');
@@ -300,11 +324,11 @@ function contrastRatio(first, second) {
     await page.selectOption('#sort-select','featured');
     await page.waitForFunction(()=>state.products.length===54);await page.evaluate(()=>scrollTo(0,0));
     await page.evaluate(()=>showProductDetail(1));await page.waitForSelector('.product-description');
-    await page.selectOption('#region-select','JP');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+    await chooseMarket('JP');
     assert.equal(await bodyState('market'),'JP');
     await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('#nebula-backdrop span:last-child')).opacity)>.86);
     assert.equal(await page.locator('.product-description').innerText(),(await page.evaluate(()=>api('/store/products/1?region=JP&lang=ja'))).data.description);
-    await page.click('#detail-close');await page.selectOption('#region-select','US');
+    await page.click('#detail-close');await chooseMarket('US');
     await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
     assert.equal(await visible('#modal'),false,'A closed dialog must stay closed when changing market');
     await page.click('#login-button');
@@ -337,7 +361,7 @@ function contrastRatio(first, second) {
     assert.equal(await page.inputValue('[name="password"]'),'visible-test-password');
     await page.click('#toggle-password');assert.equal(await page.locator('[name="password"]').getAttribute('type'),'password');
     await screenshot('auth-register-desktop');
-    await page.selectOption('#region-select','JP');
+    await chooseMarket('JP');
     await page.waitForFunction(()=>state.lang==='ja'&&!document.querySelector('#region-select').disabled);
     assert.equal(await page.locator('#auth-content h2').innerText(),'アカウントを作成');
     assert.equal(await page.inputValue('#auth-form [name="email"]'),'keep-on-language-change@example.com');
@@ -352,7 +376,7 @@ function contrastRatio(first, second) {
     assert.equal(await page.evaluate(()=>document.activeElement.id),'auth-login-tab');
     await authBrandFits();await screenshot('review-auth-japanese-login-320');
     await page.emulateMedia({reducedMotion:'no-preference'});
-    await page.selectOption('#region-select','CN');
+    await chooseMarket('CN');
     await page.waitForFunction(()=>state.lang==='zh'&&!document.querySelector('#region-select').disabled);
     await page.click('#auth-cancel');await page.setViewportSize({width:1280,height:720});
     await page.waitForFunction(()=>[...document.querySelectorAll('.auth-product-card')].every(element=>element.getAnimations()[0].playState==='paused'));
@@ -379,7 +403,23 @@ function contrastRatio(first, second) {
     assert.ok(duringDrag.x<beforeDrag.x-100,'Product image must follow the pointer before release');
     await page.mouse.up();await page.waitForFunction(()=>state.carouselIndex===1);
     assert.equal(await visible('#modal'),false,'Dragging must not open product details');
-    await page.setViewportSize({width:390,height:844});await screenshot('carousel-mobile');
+    await page.setViewportSize({width:390,height:844});
+    await page.locator('#product-carousel').scrollIntoViewIfNeeded();
+    const mobileImage=page.locator('.carousel-slide.active img');
+    const [imageBounds,mobileControls,mobileCarousel]=await Promise.all([
+      mobileImage.boundingBox(),page.locator('.carousel-controls').boundingBox(),page.locator('#carousel-viewport').boundingBox()
+    ]);
+    assert.ok(imageBounds.height>=130&&imageBounds.y+imageBounds.height<=mobileControls.y,
+      `Controls must sit below the product image: ${JSON.stringify([imageBounds,mobileControls])}`);
+    const swipeX=mobileCarousel.x+mobileCarousel.width*.78,swipeY=mobileCarousel.y+mobileCarousel.height/2;
+    await page.mouse.move(swipeX,swipeY);await page.mouse.down();
+    await page.mouse.move(swipeX-mobileCarousel.width*.4,swipeY,{steps:10});await page.mouse.up();
+    await page.waitForFunction(()=>state.carouselIndex===2);
+    assert.equal(await visible('#modal'),false);
+    await page.click('[data-carousel-index="0"]');
+    await page.waitForFunction(()=>document.querySelector('.carousel-slide.active').getBoundingClientRect().left.toFixed(0)===document.querySelector('#carousel-viewport').getBoundingClientRect().left.toFixed(0));
+    await screenshot('carousel-mobile');
+    await mobileImage.click();await page.waitForSelector('#gallery-main');await page.click('#detail-close');
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     await page.setViewportSize({width:1280,height:720});
     await page.fill('#search-input','完全不存在的轮播测试关键词');await page.click('#search-btn');
@@ -579,7 +619,7 @@ function contrastRatio(first, second) {
     await page.click('[data-cart-remove="1"]');await cartCleared;
     await page.click('#close-cart');
     for(const [market,label] of [['US','Add 1 item'],['JP','1点追加'],['CN','加入 1 件']]){
-      await page.selectOption('#region-select',market);
+      await chooseMarket(market);
       await page.waitForFunction(()=>!document.querySelector('#region-select').disabled&&state.memoryReady);
       await page.click('#open-guide');
       assert.equal(await addOne.innerText(),label);
@@ -592,12 +632,12 @@ function contrastRatio(first, second) {
     assert.equal(await addOne.innerText(),'加入 1 件');
     for(const id of [1,3])await openBundleProduct(id);
     await page.click('#close-guide');
-    await page.selectOption('#region-select','US');
+    await chooseMarket('US');
     await page.waitForFunction(()=>state.lang==='en'&&!document.querySelector('#region-select').disabled&&state.memoryReady);
     assert.deepEqual(await chat('What is the shipping cost to Japan?'),[]);
     const lastGuideReply=page.locator('#chat-messages .assistant').last();
     assert.match(await lastGuideReply.innerText(),/1500 JPY.*18000 JPY/s);
-    await page.selectOption('#region-select','CN');
+    await chooseMarket('CN');
     await page.waitForFunction(()=>state.lang==='zh'&&!document.querySelector('#region-select').disabled&&state.memoryReady);
     const headphoneCards=await chat('不要背包和出差配件了，改买耳机');assert.ok(headphoneCards.some(text=>/耳机/.test(text)),headphoneCards.join('|'));
     await page.fill('#search-input','不存在的导购链接测试商品');await page.click('#search-btn');
@@ -670,6 +710,15 @@ function contrastRatio(first, second) {
     await page.fill('#checkout-form [name="address"]','江西省赣州市南康区东山镇');await page.click('#checkout-form .primary-btn');
     await page.waitForSelector('#orders-list .order-card');const orderId=await page.locator('#orders-list h3').first().innerText();
     await page.waitForSelector('.order-card .order-items img');await screenshot('ojo-orders-desktop');
+    for(const [market,width,label] of [['US',1280,'Order total'],['JP',390,'注文合計']]){
+      await page.setViewportSize({width,height:844});
+      await chooseMarket(market);
+      assert.equal(await page.locator('.order-total-label').first().innerText(),label);
+      assert.equal(await page.locator('.order-market').first().innerText(),'CN','The order keeps its original destination');
+      await noPageOverflow(`Consumer order ${market}`);
+      await screenshot(`review-orders-${market.toLowerCase()}`);
+    }
+    await page.setViewportSize({width:1280,height:720});await chooseMarket('CN');
     assert.equal((await page.evaluate(id=>api(`/store/orders/${id}/map`),orderId)).data.polyline.length,1);
     await page.click(`[data-support="${orderId}"]`);await page.waitForFunction(()=>!state.chatBusy);
     assert.match(await page.locator('#support-messages .assistant').last().innerText(),/已付款/);
@@ -723,11 +772,55 @@ function contrastRatio(first, second) {
     assert.equal(await nebula.locator('span').first().evaluate(el=>getComputedStyle(el).animationName),'none');
     await page.waitForFunction(()=>Number(getComputedStyle(document.querySelector('#nebula-backdrop')).opacity)<.4);
     await screenshot('nebula-merchant-overview-desktop');
-    assert.equal(await page.locator('[data-merchant-nav]').count(),8);
-    await page.locator('#merchant-nav-toggle').press('Enter');
-    assert.equal(await page.locator('#merchant-nav-toggle').getAttribute('aria-expanded'),'false');
-    await page.locator('#merchant-nav-toggle').press('Enter');
-    assert.equal(await page.locator('#merchant-nav-toggle').getAttribute('aria-expanded'),'true');
+    const navLinks=page.locator('[data-merchant-nav]'),railToggle=page.locator('#merchant-nav-toggle');
+    assert.equal(await navLinks.count(),8);
+    await railToggle.press('Enter');
+    assert.equal(await railToggle.getAttribute('aria-expanded'),'false');
+    assert.equal(await railToggle.evaluate(el=>el===document.activeElement),true);
+    for(const [market,names] of [
+      ['CN',['工作台概览','商品目录','商品数据','订单处理','用户评价','售后处理','Agent 运行','商品上架管家']],
+      ['US',['Overview','Products','Product analytics','Orders','Reviews','Returns','Agent activity','Listing assistant']],
+      ['JP',['概要','商品一覧','商品データ','注文管理','レビュー','返品管理','Agent 実行','出品アシスタント']],
+    ]){
+      await chooseMarket(market);
+      for(const [index,name] of names.entries()){
+        const link=navLinks.nth(index);
+        assert.equal(await link.getAttribute('title'),name);
+        assert.match(await link.ariaSnapshot(),new RegExp(`link "${name}"`));
+      }
+      assert.ok(await navLinks.evaluateAll(links=>links.every((link,index)=>{
+        const bounds=link.getBoundingClientRect(),icon=link.querySelector('svg').getBoundingClientRect();
+        const name=link.querySelector('span'),rail=link.closest('aside').getBoundingClientRect();
+        return bounds.height>=40&&bounds.height<=48&&bounds.left>=rail.left&&bounds.right<=rail.right&&
+          Math.abs((icon.left+icon.right)-(bounds.left+bounds.right))<=1&&
+          (index===0||links[index-1].getBoundingClientRect().bottom<=bounds.top)&&getComputedStyle(name).clipPath!=='none';
+      })),'All collapsed links must be full single rows with centered icons and visually hidden names');
+      await noPageOverflow(`Collapsed navigation ${market}`);
+      await screenshot(`review-rail-collapsed-${market.toLowerCase()}`);
+    }
+    await chooseMarket('CN');
+    await navLinks.first().focus();await page.keyboard.press('Tab');
+    assert.equal(await navLinks.nth(1).evaluate(link=>link===document.activeElement),true);
+    await page.keyboard.press('Enter');await page.waitForURL('**/#merchant/products');
+    await page.waitForFunction(()=>state.merchantPage==='products');
+    assert.equal(await navLinks.nth(1).getAttribute('aria-current'),'page');
+    await railToggle.press('Enter');
+    assert.equal(await railToggle.getAttribute('aria-expanded'),'true');
+    assert.equal(await navLinks.first().locator('span').evaluate(el=>getComputedStyle(el).clipPath),'none');
+    for(const width of [1440,901,900,800,701,700,390]){
+      await page.setViewportSize({width,height:720});
+      await page.evaluate(()=>scrollTo(0,0));
+      const horizontal=width<=900;
+      assert.equal(await railToggle.isVisible(),!horizontal);
+      assert.ok(await page.locator('.workbench-shell').evaluate((shell,horizontal)=>{
+        const [nav,content]=[...shell.children].map(el=>el.getBoundingClientRect());
+        const heading=shell.querySelector('.merchant-head').getBoundingClientRect();
+        return heading.bottom<innerHeight&&(horizontal?nav.height<100&&Math.abs(content.top-nav.bottom)<1:nav.right<=content.left);
+      },horizontal),`Workbench content must start in the first viewport at ${width}px`);
+      await noPageOverflow(`Workbench ${width}px`);
+      if(width===800)await screenshot('review-workbench-800');
+    }
+    await page.setViewportSize({width:1280,height:720});
     for(const name of ['products','orders','reviews','returns','agents','listing','overview']){
       await page.click(`[data-merchant-nav="${name}"]`);
       await page.waitForFunction(name=>state.merchantPage===name,name);
@@ -744,9 +837,9 @@ function contrastRatio(first, second) {
     assert.equal(await page.locator('#merchant-orders [data-record]:visible').count(),1);
     await orderSearch.clear();
     await page.setViewportSize({width:390,height:844});
-    for(const [region,width] of [['CN',390],['US',390],['JP',320]]){
+    for(const [region,width] of [['CN',390],['US',390],['JP',390],['JP',320]]){
       await page.setViewportSize({width,height:844});
-      await page.selectOption('#region-select',region);
+      await chooseMarket(region);
       await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
       await headerFits();
       for(const name of ['products','data','orders','reviews','returns','agents','listing','overview']){
@@ -757,11 +850,41 @@ function contrastRatio(first, second) {
           const [nav,content]=[...shell.children].map(el=>el.getBoundingClientRect());
           return Math.abs(content.top-nav.bottom)<1;
         }),`${region} ${name}: content must start immediately after mobile navigation`);
+        if(width===390&&region!=='US'&&['orders','returns','agents'].includes(name)){
+          const recordId={orders:'merchant-orders',returns:'merchant-returns',agents:'agent-runs'}[name];
+          const table=page.locator(`#${recordId} .record-scroll`),action=table.locator('.record-actions button').first();
+          await table.locator('thead').scrollIntoViewIfNeeded();
+          assert.ok(await table.evaluate(el=>el.scrollWidth>el.clientWidth&&el.getBoundingClientRect().right<=innerWidth));
+          await table.evaluate(el=>el.scrollLeft=0);
+          assert.ok(await table.evaluate(el=>{
+            const row=el.querySelector('tbody tr'),range=document.createRange();
+            range.selectNodeContents(row.cells[0].querySelector('b'));
+            return range.getClientRects().length===1&&row.cells[0].offsetWidth>=100;
+          }),`${name} ${region}: record ID must stay on one readable line`);
+          await screenshot(`review-table-${name}-${region.toLowerCase()}-left`);
+          await action.focus();await table.evaluate(el=>el.scrollLeft=el.scrollWidth);
+          assert.ok(await action.evaluate(button=>{
+            const {left,right}=button.getBoundingClientRect(),region=button.closest('.record-scroll');
+            const bounds=region.getBoundingClientRect();
+            return region.scrollLeft>0&&left>=bounds.left&&right<=bounds.right;
+          }),`${name} ${region}: row action must be reachable in the scroll region`);
+          await screenshot(`review-table-${name}-${region.toLowerCase()}-actions`);
+        }
+        if(name==='overview'||name==='agents'){
+          const cards=page.locator(name==='overview'?'#merchant-kpis .kpi':'.telemetry-ribbon .kpi');
+          assert.ok(await cards.evaluateAll(items=>items.every(card=>['small','strong'].every(selector=>{
+            const text=card.querySelector(selector),range=document.createRange();
+            range.selectNodeContents(text);
+            const bounds=card.getBoundingClientRect();
+            return [...range.getClientRects()].every(line=>line.left>=bounds.left+4&&line.right<=bounds.right-4&&line.bottom<=bounds.bottom);
+          }))),`${region} ${name}: all KPI labels and values must fit at ${width}px`);
+          if(region==='JP'&&name==='overview')await screenshot(`review-kpi-jp-${width}`);
+        }
         if(region==='CN')await screenshot(`nebula-merchant-${name}-mobile`);
       }
     }
     await page.setViewportSize({width:1280,height:720});
-    await page.selectOption('#region-select','CN');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+    await chooseMarket('CN');
     await page.click('[data-merchant-nav="data"]');
     await page.waitForSelector('#product-data-chart canvas');
     assert.equal(await page.evaluate(()=>productDataChart.getOption().series[0].type),'bar');
@@ -991,6 +1114,8 @@ function contrastRatio(first, second) {
     assert.equal(await page.inputValue('#catalog-form [name="description_en"]'),'A product description to validate uploaded images.');
     await page.click('#catalog-cancel');
     await page.click('[data-merchant-nav="listing"]');await page.click('#open-listing');
+    const listingStep=page.locator('.flow-step[aria-current="step"] b');
+    assert.equal(await listingStep.innerText(),'01');
     await page.fill('#listing-form [name="title"]','轻量防水旅行背包 Pro');
     await page.fill('#listing-form [name="price_cny"]','29900');
     await page.fill('#listing-form [name="stock"]','50');
@@ -1000,17 +1125,48 @@ function contrastRatio(first, second) {
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     await page.setViewportSize({width:1280,height:720});
     await page.click('#listing-form .primary-btn');await page.waitForSelector('[data-draft-copy]');
-    const copyForm=page.locator('[data-draft-copy]').first();
+    const draftId=await page.locator('[data-draft-copy]').first().getAttribute('data-draft-copy');
+    const copyForm=page.locator(`[data-draft-copy="${draftId}"]`);
     assert.equal(await copyForm.locator('fieldset').count(),3);
     assert.equal(await copyForm.locator('[name="title_en"]').inputValue(),'Browser test item');
     assert.match(await copyForm.locator('[name="description_ja"]').inputValue(),/越境商品/);
+    assert.equal(await listingStep.innerText(),'02');
+    await page.click('#open-listing');await page.fill('#listing-form [name="title"]','取消后不保存的商品');
+    await page.click('#listing-cancel');
+    assert.equal(await visible('#listing-form'),false);
+    assert.equal(await listingStep.innerText(),'02');
+    assert.equal(await page.locator('#open-listing').evaluate(el=>el===document.activeElement),true);
+    await page.click('#open-listing');
+    assert.equal(await page.inputValue('#listing-form [name="title"]'),'');
+    await page.fill('#listing-form [name="title"]','待审核保留款浏览器验证');
+    await page.fill('#listing-form [name="price_cny"]','12900');
+    await page.fill('#listing-form [name="stock"]','14');
+    await page.fill('#listing-form [name="image_urls"]',gallery.join('\n'));
+    await page.click('#listing-form .primary-btn');
+    await page.waitForFunction(()=>document.querySelectorAll('[data-draft-copy]').length===2);
+    const nextDraftId=await page.locator('[data-draft-copy]').first().getAttribute('data-draft-copy');
+    assert.notEqual(nextDraftId,draftId);
     await copyForm.locator('[name="description_en"]').fill('Reviewed English copy from the merchant before publication.');
     await screenshot('listing-three-languages-desktop');
     await copyForm.locator('.primary-btn').click();await page.waitForFunction(()=>state.merchantProducts.length===56);
+    assert.equal(await listingStep.innerText(),'03');
+    assert.match(await page.locator('#listing-current-draft').innerText(),new RegExp(draftId));
+    assert.match(await page.locator(`[data-draft-id="${draftId}"] .status-chip`).innerText(),/已发布/);
+    assert.match(await page.locator(`[data-draft-id="${nextDraftId}"] .status-chip`).innerText(),/待审核/);
+    await page.evaluate(()=>scrollTo(0,0));await screenshot('review-listing-published');
+    await page.click('[data-merchant-nav="overview"]');await page.click('[data-merchant-nav="listing"]');
+    assert.equal(await listingStep.innerText(),'03');
+    await page.click('#open-listing');assert.equal(await listingStep.innerText(),'01');
+    await page.click('#listing-cancel');assert.equal(await listingStep.innerText(),'03');
+    assert.match(await page.locator('#listing-current-draft').innerText(),new RegExp(draftId));
+    await page.evaluate(()=>scrollTo(0,0));await screenshot('review-listing-after-cancel');
+    await page.click(`[data-draft-copy="${nextDraftId}"] textarea`);
+    await page.evaluate(()=>loadMerchant());
+    assert.equal(await listingStep.innerText(),'03');
     const published=await page.evaluate(()=>state.merchantProducts.find(p=>p.translations.en==='Browser test item'));
     assert.equal(published.description_translations.en,'Reviewed English copy from the merchant before publication.');
     await page.reload();await page.waitForFunction(()=>state.user?.role==='merchant'&&state.merchantProducts?.length===56);
-    assert.equal(await page.locator('[data-draft-copy] [name="description_en"]').inputValue(),'Reviewed English copy from the merchant before publication.');
+    assert.equal(await copyForm.locator('[name="description_en"]').inputValue(),'Reviewed English copy from the merchant before publication.');
     await page.click('[data-merchant-nav="agents"]');await page.waitForSelector('[data-run-detail]');
     assert.match(await page.locator('#agent-metrics').innerText(),/平均耗时/);
     assert.match(await page.locator('#agent-metrics').innerText(),/P95 耗时/);
@@ -1035,12 +1191,12 @@ function contrastRatio(first, second) {
     assert.match(await page.locator('.detail-fields').innerText(),/退款及库存回补完成/);
     await screenshot('refund-detail-desktop');await page.click('#record-close');
     await page.click('[data-merchant-nav="agents"]');
-    await page.selectOption('#region-select','US');await page.waitForFunction(()=>state.lang==='en'&&!document.querySelector('#region-select').disabled);
+    await chooseMarket('US');await page.waitForFunction(()=>state.lang==='en'&&!document.querySelector('#region-select').disabled);
     assert.equal(await page.locator('#merchant-page-title').innerText(),'Agent activity');
     await page.click('[data-merchant-nav="data"]');await page.waitForSelector('#product-data-chart canvas');
     assert.equal(await page.evaluate(()=>productDataChart.getOption().yAxis[0].data.some(name=>/[\u4e00-\u9fff]/.test(name))),false);
     await screenshot('merchant-english-desktop');
-    await page.selectOption('#region-select','JP');await page.waitForFunction(()=>state.lang==='ja'&&!document.querySelector('#region-select').disabled);
+    await chooseMarket('JP');await page.waitForFunction(()=>state.lang==='ja'&&!document.querySelector('#region-select').disabled);
     assert.equal(await page.locator('#merchant-page-title').innerText(),'商品データ');
     await page.setViewportSize({width:390,height:844});
     await page.waitForFunction(()=>productDataChart.getWidth()===document.querySelector('#product-data-chart').clientWidth);
@@ -1053,7 +1209,7 @@ function contrastRatio(first, second) {
     await page.locator('#agent-metrics').scrollIntoViewIfNeeded();
     await screenshot('agent-monitoring-japanese-mobile');
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-    await page.selectOption('#region-select','CN');await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
+    await chooseMarket('CN');
     await logout();await login('demo@example.com','demo1234');await page.click('[data-view="orders"]');
     const refundedOrder=page.locator('.order-card').filter({has:page.locator(`[data-support="${orderId}"]`)});
     await refundedOrder.waitFor();
@@ -1136,7 +1292,7 @@ function contrastRatio(first, second) {
     await drawerSettled();await screenshot('chat-headphones-unavailable-mobile');
     await page.click('#close-guide');
     for(const [region,locale] of [['US','en-US'],['JP','ja-JP']]){
-      await page.selectOption('#region-select',region);
+      await chooseMarket(region);
       await page.waitForFunction(()=>!document.querySelector('#region-select').disabled);
       await page.click('#open-guide');
       const hints=(await (await fetch(`${api}/store/products?region=${region}&lang=${locale.slice(0,2)}&sort=rating`)).json()).data
@@ -1168,6 +1324,23 @@ function contrastRatio(first, second) {
     await page.click('#close-guide');
     assert.equal(await bodyState('agent-state'),'closed');
     assert.equal(await page.locator('#guide-drawer').evaluate(el=>el.inert),true);
+    await chooseMarket('CN');await logout();
+    await login('empty-merchant@example.com','empty1234','merchant');
+    await page.click('[data-view="merchant"]');await page.waitForSelector('#merchant-kpis .kpi');
+    await page.evaluate(async()=>{
+      for(const product of state.merchantProducts){
+        await api(`/merchant/products/${product.id}?expected_version=${product.version}`,{method:'DELETE'});
+      }
+    });
+    await page.click('#refresh-merchant');
+    await page.waitForFunction(()=>state.merchantProducts.length===0&&state.listingDrafts?.length===0);
+    await page.click('[data-merchant-nav="listing"]');await page.waitForSelector('#listing-form');
+    assert.equal(await listingStep.innerText(),'01');
+    await page.evaluate(()=>scrollTo(0,0));await screenshot('review-listing-empty-catalog');
+    await page.click('#listing-cancel');
+    await page.click('[data-merchant-nav="overview"]');await page.click('[data-merchant-nav="listing"]');
+    assert.equal(await visible('#listing-form'),false);
+    await page.click('#open-listing');await page.waitForSelector('#listing-form');
     assert.deepEqual(errors,[]);
     console.log('Browser regression passed: open-budget recommendations with and without glass history, linked guide recommendations outside search results, history links after reload, product deep links in a new tab and after refresh, unavailable product notice, standalone auth routes and refresh, CAPTCHA, 2-second autoplay and pointer-following drag without accidental clicks, isolated guide/support sessions and reload, exact owned tracking lookup, delivered map endpoint and Bezier controls, eight workbench routes, chart pixels, gallery, comparison, private search, roles, cart/order, favorites, review/reply, stale responses, cross-tab identity, revoked sessions and mobile layout.');
   }finally{if(browser)await browser.close();child.kill('SIGTERM')}

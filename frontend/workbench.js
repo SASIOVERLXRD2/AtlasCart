@@ -17,7 +17,7 @@ function setMerchantPage(page = 'overview', updateHash = true) {
   });
   if (updateHash && location.hash !== `#merchant/${page}`) location.hash = `merchant/${page}`;
   if (page === 'data') requestAnimationFrame(renderProductData);
-  if (page === 'listing' && state.merchantProducts?.length) syncListingStep();
+  if (page === 'listing') syncListingStep();
 }
 
 function routeWorkbench() {
@@ -38,6 +38,8 @@ function clearMerchantData() {
   $('#catalog-status').value = '';
   $$('[data-table-controls] :is(input,select)').forEach(input=>input.value='');
   $('#listing-entry').replaceChildren();
+  $('#listing-entry').hidden=false;
+  $('#open-listing').setAttribute('aria-expanded','false');
   setListingStep(1);
   syncSegments();
 }

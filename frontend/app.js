@@ -1,6 +1,6 @@
 const FRONTEND_BUILD = '2026-12-05-ojo';
 const API = 'http://127.0.0.1:8188/api/v1';
-const state = { region:'CN', lang:'zh', products:[], favorites:[], cart:[], selectedCartIds:[], checkoutItems:[], searchHistory:[], listingDrafts:[], query:'', view:'store', layout:'grid', token:localStorage.getItem('atlas_token')||'', user:null, pendingView:'', productRequest:0, merchantRequest:0, conversations:{shopping:'',support:''}, chatChannel:'shopping', identityVersion:0, chatBusy:false, memoryReady:true };
+const state = { region:'CN', lang:'zh', products:[], favorites:[], cart:[], selectedCartIds:[], checkoutItems:[], searchHistory:[], listingDrafts:null, listingDraftId:null, query:'', view:'store', layout:'grid', token:localStorage.getItem('atlas_token')||'', user:null, pendingView:'', productRequest:0, merchantRequest:0, conversations:{shopping:'',support:''}, chatChannel:'shopping', identityVersion:0, chatBusy:false, memoryReady:true };
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
 const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
@@ -35,7 +35,7 @@ function resetPrivateState(){
   state.refreshDetail=null;
   pendingRequests.forEach(controller=>controller.abort());
   state.productRequest++;state.merchantRequest++;
-  state.products=[];state.cart=[];state.favorites=[];state.selectedCartIds=[];state.checkoutItems=[];state.searchHistory=[];state.listingDrafts=[];state.query='';
+  state.products=[];state.cart=[];state.favorites=[];state.selectedCartIds=[];state.checkoutItems=[];state.searchHistory=[];state.listingDrafts=null;state.listingDraftId=null;state.query='';
   $('#search-input').value='';
   state.pendingView='';state.conversations={shopping:'',support:''};state.chatChannel='shopping';state.chatBusy=false;state.memoryReady=true;state.searchHistoryRequest=(state.searchHistoryRequest||0)+1;state.compareRequest=(state.compareRequest||0)+1;
   state.catalogProducts=[];clearTimeout(window.catalogSearchTimer);
@@ -609,7 +609,7 @@ async function loadOrders(){
       return `<article class="order-card"><header class="order-card-head"><div><h3>${o.id}</h3><time datetime="${escapeHtml(o.created_at)}">${detailDate(o.created_at)}</time></div>
         <span class="status-chip ${o.status==='COMPLETED'?'green':o.status==='REFUNDED'?'gray':o.status==='SHIPPED'?'blue':'orange'}">${t(statusLabel(o.status))}</span></header>
         <div class="order-card-body"><ul class="order-items">${o.items.map(x=>`<li>${productImage(x.product)}<div><b data-user-content>${escapeHtml(x.product.title)}</b><small>${t('数量')} × ${x.quantity}</small><strong>${money(x.line_total,o.currency)}</strong></div></li>`).join('')}</ul>
-        <div class="order-summary"><small>订单总额 · ${o.region}</small><strong>${money(o.total,o.currency)}</strong><div class="order-checkpoint"><i data-lucide="circle-check"></i><span>订单已付款<br><small>${detailDate(o.created_at)}</small></span></div></div></div>
+        <div class="order-summary"><small><span class="order-total-label">订单总额</span> · <span class="order-market">${o.region}</span></small><strong>${money(o.total,o.currency)}</strong><div class="order-checkpoint"><i data-lucide="circle-check"></i><span>订单已付款<br><small>${detailDate(o.created_at)}</small></span></div></div></div>
         <div class="order-actions">
         <button data-timeline="${o.id}"><i data-lucide="route"></i>物流详情</button><button data-support="${o.id}"><i data-lucide="headset"></i>联系客服</button>
         ${o.status!=='REFUNDED'&&(!ret||ret.status==='REJECTED')?`<button class="primary" data-return="${o.id}">申请退货</button>`:''}
@@ -699,6 +699,7 @@ async function showMerchantOrder(id){
 }
 function renderListingDrafts(drafts=state.listingDrafts){
   state.listingDrafts=drafts;
+  state.listingDraftId??=drafts[0]?.id||null;
   const box=$('#listing-result');
   if(!box)return;
   box.classList.toggle('hidden',!drafts.length);
@@ -714,17 +715,21 @@ function renderListingDrafts(drafts=state.listingDrafts){
     const fields=Object.fromEntries(new FormData(form)),button=$('button',form);
     button.disabled=true;
     try{
-      await api(`/merchant/listing-drafts/${encodeURIComponent(form.dataset.draftCopy)}/approve`,{method:'POST',body:JSON.stringify({
+      const {data}=await api(`/merchant/listing-drafts/${encodeURIComponent(form.dataset.draftCopy)}/approve`,{method:'POST',body:JSON.stringify({
         description:fields.description,translations:{en:fields.title_en,ja:fields.title_ja},
         description_translations:{en:fields.description_en,ja:fields.description_ja}})});
-      setListingStep(3);toast('商品已发布');await loadMerchant();
+      state.listingDraftId=data.id;
+      state.listingDrafts=state.listingDrafts.map(draft=>draft.id===data.id?{...draft,status:data.status}:draft);
+      setListingEntry(false);syncListingStep();toast('商品已发布');await loadMerchant();
     }catch(error){toast(error.message);button.disabled=false}
   });
 }
 function syncListingStep(){
-  if($('#listing-form'))return;
-  if(state.listingDrafts.length)setListingStep(state.listingDrafts[0].status==='APPROVED'?3:2);
-  else showListing();
+  if(!state.listingDrafts)return;
+  const entry=$('#listing-entry'),draft=state.listingDrafts.find(item=>item.id===state.listingDraftId);
+  if(!draft&&!entry.hidden&&!$('#listing-form')){showListing();return}
+  if(entry.hidden&&draft)setListingStep(draft.status==='APPROVED'?3:2,draft);
+  else setListingStep(1);
 }
 async function loadMerchant(){
   if(state.user?.role!=='merchant')return;
@@ -804,33 +809,45 @@ async function shipOrder(id){
   }catch(e){toast(e.message)}
 }
 async function advanceShipment(id){const location=window.prompt('物流到达地点（如：东京分拨中心）');if(!location?.trim())return;const complete=window.confirm('如果已送达收货地址，请选择“确定”；否则选择“取消”记录运输节点。');const detail=window.prompt('节点说明（可选）')||'';try{await api(`/merchant/orders/${id}/shipment-events`,{method:'POST',body:JSON.stringify({status:complete?'COMPLETED':'SHIPPED',location:location.trim(),detail})});toast(complete?'已确认送达':'物流节点已更新');loadMerchant()}catch(e){toast(e.message)}}
-function setListingStep(step){
+function setListingStep(step,draft){
   $$('.listing-flow .flow-step').forEach((item,index)=>{
     item.classList.toggle('active',index===step-1);item.classList.toggle('done',index<step-1);
     if(index===step-1)item.setAttribute('aria-current','step');else item.removeAttribute('aria-current');
   });
+  const current=$('#listing-current-draft');
+  current.hidden=!draft;
+  current.textContent=draft?`${draft.title} · ${draft.id}`:'';
+}
+function setListingEntry(open){
+  $('#listing-entry').hidden=!open;
+  $('#open-listing').setAttribute('aria-expanded',String(open));
 }
 function showListing(focus=false){
-  if($('#listing-form')){if(focus)$('#listing-form [name="title"]').focus();return}
+  setListingEntry(true);
   setListingStep(1);
-  $('#listing-entry').innerHTML=`<form id="listing-form" class="form-grid"><div class="listing-upload">${imagePickerMarkup()}</div><label>商品名称<input name="title" required></label><label>商品描述<textarea name="description" minlength="10" maxlength="2000"></textarea></label><label>商品类目<select name="category">${CATEGORY_OPTIONS.map(category => `<option value="${escapeHtml(category)}" ${category==='旅行装备'?'selected':''}>${escapeHtml(category)}</option>`).join('')}</select></label><label>价格（分）<input type="number" name="price_cny" min="1" required></label><label>库存<input type="number" name="stock" min="0" required></label><label>图片地址（每行一张，发布至少三张）<textarea name="image_urls" rows="2" placeholder="https://..."></textarea></label><div class="form-actions"><button class="primary-btn">生成草稿</button></div></form>`;
+  if($('#listing-form')){if(focus)$('#listing-form [name="title"]').focus();return}
+  $('#listing-entry').innerHTML=`<form id="listing-form" class="form-grid"><div class="listing-upload">${imagePickerMarkup()}</div><label>商品名称<input name="title" required></label><label>商品描述<textarea name="description" minlength="10" maxlength="2000"></textarea></label><label>商品类目<select name="category">${CATEGORY_OPTIONS.map(category => `<option value="${escapeHtml(category)}" ${category==='旅行装备'?'selected':''}>${escapeHtml(category)}</option>`).join('')}</select></label><label>价格（分）<input type="number" name="price_cny" min="1" required></label><label>库存<input type="number" name="stock" min="0" required></label><label>图片地址（每行一张，发布至少三张）<textarea name="image_urls" rows="2" placeholder="https://..."></textarea></label><div class="form-actions"><button type="button" class="outline-btn" id="listing-cancel">取消</button><button class="primary-btn">生成草稿</button></div></form>`;
   bindImagePicker($('#listing-form'));
+  const cancel=$('#listing-cancel');
+  cancel.onclick=()=>{
+    $('#listing-entry').replaceChildren();setListingEntry(false);syncListingStep();$('#open-listing').focus();
+  };
   if(focus)$('#listing-form [name="title"]').focus();
   $('#listing-form').onsubmit=async e=>{
     e.preventDefault();
-    const submit=$('.primary-btn',e.target);if(submit.disabled)return;submit.disabled=true;
+    const submit=$('.primary-btn',e.target);if(submit.disabled)return;submit.disabled=true;cancel.disabled=true;
     const data=Object.fromEntries(new FormData(e.target));
     data.price_cny=Number(data.price_cny);data.stock=Number(data.stock);
     try{
       data.images=data.image_urls.split('\n').map(x=>x.trim()).filter(Boolean).concat(await Promise.all([...e.target.image_files.files].map(uploadImage)));
-      const result=await api('/merchant/listing-drafts/generate',{method:'POST',body:JSON.stringify(data)});
-      state.listingDrafts=[result.data,...state.listingDrafts.filter(draft=>draft.id!==result.data.id)];
-      renderListingDrafts();
+      const {data:draft}=await api('/merchant/listing-drafts/generate',{method:'POST',body:JSON.stringify(data)});
+      state.listingDraftId=draft.id;
+      renderListingDrafts([draft,...(state.listingDrafts||[])]);
       $('#listing-entry').replaceChildren();
-      setListingStep(2);
-      $('[data-draft-copy] textarea')?.focus();
+      setListingEntry(false);syncListingStep();
+      $(`[data-draft-copy="${draft.id}"] textarea`).focus();
       toast('草稿已保存，可继续生成下一件商品');
-    }catch(error){toast(error.message)}finally{submit.disabled=false}
+    }catch(error){toast(error.message)}finally{submit.disabled=false;cancel.disabled=false}
   };
 }
 function bind(){

@@ -154,14 +154,14 @@
         <aside class="workbench-sidebar">
           <h2><i data-lucide="sparkles" aria-hidden="true"></i><span>Merchant Studio</span></h2>
           <nav id="workbench-nav" aria-label="工作台功能导航">
-            <a href="#merchant/overview" data-merchant-nav="overview"><i data-lucide="layout-dashboard"></i>工作台概览</a>
-            <a href="#merchant/products" data-merchant-nav="products"><i data-lucide="package"></i>商品目录</a>
-            <a href="#merchant/data" data-merchant-nav="data"><i data-lucide="chart-no-axes-combined"></i>商品数据</a>
-            <a href="#merchant/orders" data-merchant-nav="orders"><i data-lucide="clipboard-list"></i>订单处理</a>
-            <a href="#merchant/reviews" data-merchant-nav="reviews"><i data-lucide="message-square"></i>用户评价</a>
-            <a href="#merchant/returns" data-merchant-nav="returns"><i data-lucide="rotate-ccw"></i>售后处理</a>
-            <a href="#merchant/agents" data-merchant-nav="agents"><i data-lucide="bot"></i>Agent 运行</a>
-            <a href="#merchant/listing" data-merchant-nav="listing"><i data-lucide="sparkles"></i>商品上架管家</a>
+            <a href="#merchant/overview" data-merchant-nav="overview" title="工作台概览"><i data-lucide="layout-dashboard" aria-hidden="true"></i><span>工作台概览</span></a>
+            <a href="#merchant/products" data-merchant-nav="products" title="商品目录"><i data-lucide="package" aria-hidden="true"></i><span>商品目录</span></a>
+            <a href="#merchant/data" data-merchant-nav="data" title="商品数据"><i data-lucide="chart-no-axes-combined" aria-hidden="true"></i><span>商品数据</span></a>
+            <a href="#merchant/orders" data-merchant-nav="orders" title="订单处理"><i data-lucide="clipboard-list" aria-hidden="true"></i><span>订单处理</span></a>
+            <a href="#merchant/reviews" data-merchant-nav="reviews" title="用户评价"><i data-lucide="message-square" aria-hidden="true"></i><span>用户评价</span></a>
+            <a href="#merchant/returns" data-merchant-nav="returns" title="售后处理"><i data-lucide="rotate-ccw" aria-hidden="true"></i><span>售后处理</span></a>
+            <a href="#merchant/agents" data-merchant-nav="agents" title="Agent 运行"><i data-lucide="bot" aria-hidden="true"></i><span>Agent 运行</span></a>
+            <a href="#merchant/listing" data-merchant-nav="listing" title="商品上架管家"><i data-lucide="sparkles" aria-hidden="true"></i><span>商品上架管家</span></a>
           </nav>
           <button class="symbol-btn rail-toggle" id="merchant-nav-toggle" type="button" title="折叠导航" aria-label="折叠导航" aria-expanded="true" aria-controls="workbench-nav"><i data-lucide="panel-left-close"></i></button>
         </aside>
@@ -202,8 +202,9 @@
             <div id="agent-runs" class="record-region"></div>
           </section>
           <section data-merchant-page="listing" class="panel listing-panel hidden">
-            <div class="panel-head"><button class="primary-btn" id="open-listing"><i data-lucide="plus"></i>AI 商品上架</button></div>
+            <div class="panel-head"><button class="primary-btn" id="open-listing" aria-controls="listing-entry" aria-expanded="false"><i data-lucide="plus"></i>AI 商品上架</button></div>
             <div class="listing-flow"><div class="flow-step active"><b>01</b><span>中文资料</span></div><div class="flow-line"></div><div class="flow-step"><b>02</b><span>多语言草稿</span></div><div class="flow-line"></div><div class="flow-step"><b>03</b><span>审核发布</span></div></div>
+            <p id="listing-current-draft" class="form-note" aria-live="polite" data-user-content hidden></p>
             <div id="listing-entry"></div><div id="listing-result" class="listing-result hidden"></div>
           </section>
         </div>

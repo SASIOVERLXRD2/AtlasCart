@@ -96,10 +96,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{ou
 .primary-btn:disabled{opacity:.5;cursor:wait}
 @media(max-width:1100px){.workbench-content .kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.workbench-content{padding:22px}.workbench-shell{grid-template-columns:185px minmax(0,1fr)}}
 @media(max-width:700px){
-  .workbench-shell{grid-template-columns:1fr}.workbench-sidebar{position:static;height:auto;padding:12px;border-right:0;border-bottom:1px solid var(--line)}
-  .workbench-sidebar h2{margin:0 6px 10px}.workbench-sidebar nav{display:flex;overflow:auto;gap:6px}
-  .workbench-sidebar a{flex:0 0 auto;padding:9px;gap:6px}
-  .workbench-content{padding:20px 16px}.workbench-content .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .workbench-content{padding:20px 16px}
   .chart-view-toggle{width:100%}.chart-view-toggle button{flex:1;padding:8px 6px}
   .workbench-content .panel-head{gap:8px;flex-wrap:wrap}
   .carousel-footer{left:5%;right:5%;gap:7px;flex-wrap:wrap;padding:10px 0}
@@ -646,8 +643,6 @@ body[data-agent-state="thinking"] .drawer-head::after {animation:agent-breathe 1
   .tip-box {display:flex;align-items:center;padding:6px 8px}
   .tip-box small {display:none}
   .tip-box button {margin:0 0 0 auto}
-  .workbench-shell {grid-template-rows:auto 1fr}
-  .workbench-sidebar a.active {box-shadow:inset 0 -2px var(--market)}
 }
 @media(max-width:560px) {
   .hero-agent-dock {grid-template-columns:1fr}
