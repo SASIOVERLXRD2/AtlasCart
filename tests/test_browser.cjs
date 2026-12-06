@@ -287,6 +287,52 @@ function contrastRatio(first, second) {
     assert.deepEqual(await marketTabOrder(2),['region-select','login-button']);
     await screenshot('nebula-store-cn-mobile');
     await page.setViewportSize({width:1280,height:720});
+    const focusIs=selector=>page.locator(selector).evaluate(el=>el===document.activeElement);
+    const catalogFor=region=>page.waitForFunction(region=>!document.querySelector('#region-select').disabled&&
+      state.products.length===54&&state.products.every(p=>p.currency==={CN:'CNY',US:'USD',JP:'JPY'}[region]),region);
+    await page.locator('.main-nav .nav-btn.active').focus();
+    assert.deepEqual(await marketTabOrder(2),['CN','US']);
+    await page.keyboard.press('Enter');await catalogFor('US');
+    assert.equal(await focusIs('[data-market-option="US"]'),true,'Desktop market refresh must restore the US button focus');
+    await screenshot('testfix-market-desktop-us');
+    assert.deepEqual(await marketTabOrder(1),['JP']);
+
+    await page.setViewportSize({width:390,height:844});
+    const regionSelect=page.locator('#region-select');
+    await page.locator('.main-nav .nav-btn.active').focus();
+    assert.deepEqual(await marketTabOrder(1),['region-select']);
+    await regionSelect.selectOption('JP');await catalogFor('JP');
+    assert.equal(await focusIs('#region-select'),true,'Mobile market refresh must restore native select focus');
+    await screenshot('testfix-market-mobile-jp');
+    assert.deepEqual(await marketTabOrder(1),['login-button']);
+
+    const marketCatalog=target=>target.origin===new URL(api).origin&&
+      target.pathname==='/api/v1/store/products'&&target.searchParams.has('sort');
+    const failMarket=route=>route.fulfill({status:503,json:{detail:'Offline market refresh fixture'}});
+    await page.route(marketCatalog,failMarket);
+    await regionSelect.focus();await chooseMarket('US');
+    assert.equal(await page.locator('#toast').innerText(),'Offline market refresh fixture');
+    assert.equal(await focusIs('#region-select'),true,'Failed refresh must also restore focus');
+    await page.unroute(marketCatalog,failMarket);
+
+    let releaseMarket,enteredMarket;
+    const marketPending=new Promise(resolve=>enteredMarket=resolve),marketGate=new Promise(resolve=>releaseMarket=resolve);
+    const holdMarket=async route=>{
+      const response=await route.fetch();
+      enteredMarket();
+      await marketGate;
+      await route.fulfill({response});
+    };
+    await page.route(marketCatalog,holdMarket);
+    await regionSelect.selectOption('CN');await marketPending;
+    try{
+      assert.equal(await regionSelect.isDisabled(),true);
+      await page.locator('#search-input').focus();
+    }finally{releaseMarket()}
+    await catalogFor('CN');
+    assert.equal(await focusIs('#search-input'),true,'Market refresh must not steal focus that the user moved');
+    await page.unroute(marketCatalog,holdMarket);
+    await page.setViewportSize({width:1280,height:720});
     await page.fill('#search-input','旅行背包');await page.keyboard.press('Enter');
     await page.waitForFunction(()=>state.query==='旅行背包'&&state.products.some(product=>product.id===1)&&state.products.length<54);
     await page.click('[data-layout="list"]');
@@ -719,6 +765,13 @@ function contrastRatio(first, second) {
       await screenshot(`review-orders-${market.toLowerCase()}`);
     }
     await page.setViewportSize({width:1280,height:720});await chooseMarket('CN');
+    const jpOrder=await page.evaluate(async()=>(
+      await api('/store/orders',{method:'POST',body:JSON.stringify({
+        email:state.user.email,customer_name:state.user.display_name,address:'東京都千代田区丸の内1丁目',
+        region:'JP',items:[{product_id:1,quantity:2},{product_id:5,quantity:1}]
+      })})
+    ).data);
+    assert.equal(jpOrder.currency,'JPY');
     assert.equal((await page.evaluate(id=>api(`/store/orders/${id}/map`),orderId)).data.polyline.length,1);
     await page.click(`[data-support="${orderId}"]`);await page.waitForFunction(()=>!state.chatBusy);
     assert.match(await page.locator('#support-messages .assistant').last().innerText(),/已付款/);
@@ -953,6 +1006,56 @@ function contrastRatio(first, second) {
     await page.click('#taobao-form .primary-btn');await page.waitForFunction(()=>document.querySelector('#modal').classList.contains('hidden'));
     assert.match(await page.locator('#merchant-kpis').innerText(),/收藏用户\s*1人/);
     await page.click('[data-merchant-nav="orders"]');
+    await page.setViewportSize({width:390,height:844});
+    const merchantDetail=(id)=>page.locator(`[data-order-detail="${id}"]`);
+    const modal=page.locator('#modal');
+    const shipmentForm=modal.locator('#shipment-info-form');
+    async function openOrderDetail(id,currency,market){
+      const response=page.waitForResponse(result=>result.url()===`${api}/merchant/orders/${id}`&&result.request().method()==='GET');
+      await merchantDetail(id).press('Enter');
+      const actual=await response;
+      assert.equal(actual.status(),200);
+      const {data:order}=await actual.json();
+      assert.equal(order.currency,currency);
+      assert.ok(order.items.every(item=>!Object.hasOwn(item,'currency')));
+      await shipmentForm.waitFor({timeout:3000});
+      assert.match(await modal.locator('h2').innerText(),new RegExp(id));
+      const formatter=new Intl.NumberFormat({CN:'zh-CN',JP:'ja-JP'}[market],{style:'currency',currency});
+      const amounts=order.items.map(item=>formatter.format(item.line_total/(currency==='JPY'?1:100)));
+      assert.deepEqual(await modal.locator('.merchant-order-items span').allTextContents(),
+        order.items.map((item,index)=>`${item.product.title} × ${item.quantity} · ${amounts[index]}`));
+      assert.deepEqual(await modal.locator('.timeline-item b').allTextContents(),
+        order.timeline.map(event=>market==='JP'&&event.status==='PAID'?'支払い済み':event.title));
+      assert.doesNotMatch(await page.locator('#toast').innerText(),/Currency code is required|TypeError/);
+      await noPageOverflow(`Merchant order detail ${market}/${currency}`);
+      await screenshot(`testfix-order-detail-${market.toLowerCase()}-${currency.toLowerCase()}`);
+    }
+    for(const market of ['CN','JP']){
+      await chooseMarket(market);
+      await openOrderDetail(orderId,'CNY',market);
+      await page.click('#merchant-order-close');
+      await openOrderDetail(jpOrder.id,'JPY',market);
+      if(market==='JP'){
+        await shipmentForm.locator('[name="carrier"]').fill('Japan Post');
+        await shipmentForm.locator('[name="tracking_number"]').fill('JPTEST20261205');
+        const saved=page.waitForResponse(response=>response.url()===`${api}/merchant/orders/${jpOrder.id}/shipment`&&response.request().method()==='PATCH');
+        await shipmentForm.locator('.primary-btn').click();
+        assert.equal((await saved).status(),200);await modal.waitFor({state:'hidden'});
+        await openOrderDetail(jpOrder.id,'JPY',market);
+        assert.equal(await shipmentForm.locator('[name="carrier"]').inputValue(),'Japan Post');
+        assert.equal(await shipmentForm.locator('[name="tracking_number"]').inputValue(),'JPTEST20261205');
+        await screenshot('testfix-order-shipment-saved');
+      }
+      await page.click('#merchant-order-close');
+    }
+    const rejectedDetail=`${api}/merchant/orders/${jpOrder.id}`;
+    const failDetail=route=>route.fulfill({status:503,json:{detail:'Offline order detail fixture'}});
+    await page.route(rejectedDetail,failDetail);
+    await merchantDetail(jpOrder.id).press('Enter');
+    await page.waitForFunction(()=>document.querySelector('#toast').textContent==='Offline order detail fixture');
+    assert.equal(await modal.isVisible(),false,'An unsuccessful detail request must not open a shell');
+    await page.unroute(rejectedDetail,failDetail);
+    await page.setViewportSize({width:1280,height:720});await chooseMarket('CN');
     await page.click(`[data-ship="${orderId}"]`);await page.waitForSelector('#ship-order-form');
     await page.fill('#ship-order-form [name="carrier"]','顺丰国际');await page.fill('#ship-order-form [name="tracking_number"]','SF2026101300');
     await page.click('#ship-order-form .primary-btn');await page.waitForSelector(`[data-shipment="${orderId}"]`);

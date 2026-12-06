@@ -103,14 +103,24 @@ async function loadCart(){
   try{const result=await api('/store/cart');state.cart=result.data.items.map(item=>({product_id:item.product.id,quantity:item.quantity}));state.region=result.data.region.code;state.lang={CN:'zh',JP:'ja',US:'en'}[state.region];localStorage.setItem('atlas_region',state.region);applyLocale();state.selectedCartIds=state.cart.map(item=>item.product_id);updateCartCount();return true}catch(error){if(error.name!=='AbortError')toast(error.message);return false}
 }
 async function changeMarket(region){
-  state.region=region;state.lang={CN:'zh',US:'en',JP:'ja'}[region];
-  localStorage.setItem('atlas_region',region);applyLocale();syncAgentState();
-  const select=$('#region-select');select.disabled=true;
-  $$('[data-market-option]').forEach(button=>button.disabled=true);
-  const modalOpen=!$('#modal').classList.contains('hidden'),chatDraft=$('#chat-input').value;
-  const checkout=modalOpen?$('#checkout-form'):null,values=checkout?Object.fromEntries(new FormData(checkout)):null;
-  const draftValues=$$('[data-draft-copy]').map(form=>({id:form.dataset.draftCopy,fields:Object.fromEntries(new FormData(form))}));
+  const select=$('#region-select'),buttons=$$('[data-market-option]');
+  if(select.disabled)return;
+  const focused=document.activeElement,restoreFocus=focused===select||buttons.includes(focused);
+  const interactions=new AbortController();
+  let focusTaken=false;
+  if(restoreFocus){
+    const noteInteraction=()=>{focusTaken=true};
+    for(const type of ['focusin','pointerdown'])document.addEventListener(type,noteInteraction,{capture:true,signal:interactions.signal});
+  }
+  const version=state.identityVersion,view=state.view;
+  select.disabled=true;
+  buttons.forEach(button=>button.disabled=true);
   try{
+    state.region=region;state.lang={CN:'zh',US:'en',JP:'ja'}[region];
+    localStorage.setItem('atlas_region',region);applyLocale();syncAgentState();
+    const modalOpen=!$('#modal').classList.contains('hidden'),chatDraft=$('#chat-input').value;
+    const checkout=modalOpen?$('#checkout-form'):null,values=checkout?Object.fromEntries(new FormData(checkout)):null;
+    const draftValues=$$('[data-draft-copy]').map(form=>({id:form.dataset.draftCopy,fields:Object.fromEntries(new FormData(form))}));
     await persistCart();
     await Promise.all([loadProducts(),loadFavorites(state.view==='favorites')]);
     if(state.view==='merchant'){
@@ -134,7 +144,16 @@ async function changeMarket(region){
     }
     selectChatChannel(state.chatChannel);
     $('#chat-input').value=chatDraft;
-  }catch(error){toast(error.message)}finally{select.disabled=false;$$('[data-market-option]').forEach(button=>button.disabled=false)}
+  }catch(error){toast(error.message)}finally{
+    interactions.abort();
+    select.disabled=false;
+    buttons.forEach(button=>button.disabled=false);
+    if(restoreFocus&&!focusTaken&&document.activeElement===document.body&&
+       version===state.identityVersion&&view===state.view&&$('#modal').classList.contains('hidden')&&$('#guide-drawer').inert){
+      const target=select.getClientRects().length?select:buttons.find(button=>button.dataset.marketOption===state.region);
+      if(target?.getClientRects().length)target.focus({preventScroll:true});
+    }
+  }
 }
 function switchView(view){
   if((view==='orders'||view==='favorites'||view==='merchant')&&!state.user){state.pendingView=view;showAuth();return}
@@ -691,10 +710,10 @@ async function showShipmentEventEdit(orderId,event){
 async function showMerchantOrder(id){
   try{
     const r=await api(`/merchant/orders/${encodeURIComponent(id)}`),o=r.data,s=o.shipment||{},shipmentLocked=o.status==='COMPLETED'||o.status==='REFUNDED';
-    $('#modal').classList.remove('hidden');
-    $('#modal-content').innerHTML=`<h2>订单 ${escapeHtml(o.id)}</h2><p class="form-note">${escapeHtml(o.customer_name)} · ${escapeHtml(o.email)} · ${escapeHtml(o.address)}</p><p>${o.items.map(item=>`${escapeHtml(item.product.title)} × ${item.quantity} · ${money(item.line_total,item.currency)}`).join('<br>')}</p><div class="merchant-shipment-summary"><span class="status-chip ${o.status==='COMPLETED'?'green':o.status==='SHIPPED'?'blue':'orange'}">${statusLabel(o.status)}</span><small>统一发货地址：上海市浦东新区世纪大道1号</small>${shipmentLocked?'<small>订单已送达，物流信息已锁定</small>':''}</div><form id="shipment-info-form" class="form-grid">${carrierOptions()}<label>承运商<input name="carrier" maxlength="80" list="carrier-options" value="${escapeHtml(s.carrier)}" placeholder="如：顺丰国际" ${o.status==='SHIPPED'?'required':''} ${shipmentLocked?'disabled':''}></label><label>运单号<input name="tracking_number" maxlength="120" value="${escapeHtml(s.tracking_number)}" placeholder="填写物流单号" ${o.status==='SHIPPED'?'required':''} ${shipmentLocked?'disabled':''}></label><div class="form-actions"><button type="button" class="outline-btn" id="merchant-order-close">关闭</button><button class="primary-btn" ${shipmentLocked?'disabled':''}>保存物流信息</button></div></form><h3>物流时间线</h3><div class="timeline">${o.timeline.map(x=>`<div class="timeline-item"><div><b>${escapeHtml(x.title)}</b><small>${escapeHtml(x.detail)}<br>${new Date(x.created_at).toLocaleString()}</small></div>${o.status!=='COMPLETED'&&o.status!=='REFUNDED'&&x.status!=='PAID'?`<button class="timeline-edit" data-edit-shipment="${x.id}">编辑</button>`:''}</div>`).join('')}</div>`;
+    $('#modal-content').innerHTML=`<h2>订单 ${escapeHtml(o.id)}</h2><p class="form-note">${escapeHtml(o.customer_name)} · ${escapeHtml(o.email)} · ${escapeHtml(o.address)}</p><p class="merchant-order-items">${o.items.map(item=>`<span data-user-content>${escapeHtml(item.product.title)} × ${item.quantity} · ${money(item.line_total,o.currency)}</span>`).join('<br>')}</p><div class="merchant-shipment-summary"><span class="status-chip ${o.status==='COMPLETED'?'green':o.status==='SHIPPED'?'blue':'orange'}">${statusLabel(o.status)}</span><small>统一发货地址：上海市浦东新区世纪大道1号</small>${shipmentLocked?'<small>订单已送达，物流信息已锁定</small>':''}</div><form id="shipment-info-form" class="form-grid">${carrierOptions()}<label>承运商<input name="carrier" maxlength="80" list="carrier-options" value="${escapeHtml(s.carrier)}" placeholder="如：顺丰国际" ${o.status==='SHIPPED'?'required':''} ${shipmentLocked?'disabled':''}></label><label>运单号<input name="tracking_number" maxlength="120" value="${escapeHtml(s.tracking_number)}" placeholder="填写物流单号" ${o.status==='SHIPPED'?'required':''} ${shipmentLocked?'disabled':''}></label><div class="form-actions"><button type="button" class="outline-btn" id="merchant-order-close">关闭</button><button class="primary-btn" ${shipmentLocked?'disabled':''}>保存物流信息</button></div></form><h3>物流时间线</h3><div class="timeline">${o.timeline.map(x=>`<div class="timeline-item"><div><b>${escapeHtml(x.title)}</b><small>${escapeHtml(x.detail)}<br>${new Date(x.created_at).toLocaleString()}</small></div>${o.status!=='COMPLETED'&&o.status!=='REFUNDED'&&x.status!=='PAID'?`<button class="timeline-edit" data-edit-shipment="${x.id}">编辑</button>`:''}</div>`).join('')}</div>`;
     $('#merchant-order-close').onclick=()=>$('#modal').classList.add('hidden');$$('[data-edit-shipment]').forEach(button=>button.onclick=()=>showShipmentEventEdit(id,o.timeline.find(event=>String(event.id)===button.dataset.editShipment)));
     $('#shipment-info-form').onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));try{await api(`/merchant/orders/${encodeURIComponent(id)}/shipment`,{method:'PATCH',body:JSON.stringify(data)});toast('物流信息已保存');$('#modal').classList.add('hidden');loadMerchant()}catch(error){toast(error.message)}};
+    $('#modal').classList.remove('hidden');
   }catch(error){toast(error.message)}
 }
 function renderListingDrafts(drafts=state.listingDrafts){
