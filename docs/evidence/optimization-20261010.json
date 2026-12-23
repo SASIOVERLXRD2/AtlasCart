@@ -1,0 +1,103 @@
+{
+  "date": "2026-10-10",
+  "timezone": "Asia/Shanghai",
+  "build": "2026-10-10-account-favorites-reviews-b98a2fc18f5e3de2",
+  "tests": {
+    "api": {
+      "passed": 36
+    },
+    "launcher": {
+      "passed": 3
+    },
+    "total_unittest": 39,
+    "python_runtimes": [
+      "3.9.6",
+      "3.12.14"
+    ],
+    "browser": {
+      "status": "passed",
+      "engine": "Google Chrome via Playwright",
+      "python_runtimes": [
+        "3.9.6",
+        "3.12.14"
+      ],
+      "isolated_database": true,
+      "scenarios": [
+        "role_navigation",
+        "24_categories",
+        "consumer_merchant_memory",
+        "favorite_persistence_and_counts",
+        "checkout",
+        "shipment",
+        "order_review_and_reply",
+        "reload",
+        "escaped_review_text",
+        "stale_response",
+        "cross_tab_identity",
+        "revoked_session",
+        "anonymous_partial_checkout",
+        "mobile_layout",
+        "login_register_buttons",
+        "subject_specific_product_cards",
+        "guest_mobile_layout"
+      ]
+    },
+    "syntax_compile_and_whitespace": "passed",
+    "external_services": "mocked",
+    "guide_scenarios": [
+      "topic_switch",
+      "merchant_created_product",
+      "english_japanese_titles",
+      "budget_followup",
+      "stock_filter",
+      "model_catalog_ids",
+      "assistant_topic_followup",
+      "clarification"
+    ]
+  },
+  "database_upgrade": {
+    "original_products": 8,
+    "added_products": 48,
+    "total_products": 56,
+    "active_products": 54,
+    "preserved_orders": 5,
+    "original_rows_unchanged": true,
+    "integrity": "ok",
+    "backup": ".backups/optimization-20261010/shop-before-upgrade.db"
+  },
+  "live_smoke": {
+    "backend_ready": true,
+    "frontend_current": true,
+    "categories": 24,
+    "guide_products": {
+      "轻量防水旅行背包": [
+        "轻量防水旅行背包"
+      ],
+      "户外咖啡滤杯": [
+        "旅行便携咖啡滤杯"
+      ],
+      "园艺浇水壶": [
+        "园艺浇水壶"
+      ]
+    },
+    "headphones": "DRAFT in demo database; correctly excluded from recommendations"
+  },
+  "source_sha256": {
+    "backend/app.py": "5382ebd70e7b548517ea8306b9c203bdaea8b2a7dfd9dd8e7e82dfb21926963b",
+    "backend/catalog.py": "a208ac6ebeed6856f308c2c655c6aea0d8776972da8c101e9715a491f11b2aac",
+    "backend/seed.py": "66ef526dc043da3202761a11d74e42dd7653b4f77354066d0a31fac6943a73a8",
+    "frontend/app.js": "e2393ce4d8bcdba7c704b55be77067adac107d5a4e8f8534d01ac07a6b57823e",
+    "frontend/catalog.js": "9d6859a2a71bbe5908571c095c8565ea0f9147487b6b638f1bcb1d5006172a67",
+    "frontend/index.html": "771a7f7829fbb25a1152a2f9f221e81ca87070a0925bde8644d2977c508bf927",
+    "frontend/styles.css": "e75a367e55977eeb912e616b55205e29d55d9cfa9365e62564381eb1051043e5",
+    "tests/test_api.py": "ec2443fc2c88cf981256d7f09aa18737a8f131a2cb7e278443bbb71db13eea13",
+    "tests/test_launcher.py": "d23dc3d28744aaaaa36e6d56a0018a216c735a238843c3a50d5a9e2af3c4fbd5",
+    "tests/test_browser.cjs": "bddee58289267423722a2ded2ec81b5d9e933439a52091f583f11ff78d695c7a",
+    "scripts/benchmark.py": "dc5c9ca40d5dd1d4c42d6e156752c52a0e22fa20549b8548dd60f934d69b09d4",
+    "backend/guide.py": "657f5bf38f5af5bf021f7c15efe202fbb1b4bcb3cb939a0ac3e2068989f04fe2",
+    "README.md": "0c21ad0692733595a1a6e33148a0fcade088b6b52308f13db694688a2f2d07dd",
+    "docs/账号隔离收藏与评价接口.md": "043c6514714b192723a8f50ffeb4869fba3fce2432e1751247bab5f7e2854312",
+    "docs/第六阶段验收与论文材料.md": "f2986ae332dbd36d3eb9f12e03eeedbb9cf9a280203a7f7f37902611d53909d8",
+    "系统架构与功能设计方案.md": "7bd4a4eee631f7de03b8e9fc8ff279372de655641c374f27767e207e2daacae6"
+  }
+}

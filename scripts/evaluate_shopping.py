@@ -367,7 +367,7 @@ def summary(rows):
 def remote_configuration(path):
     config = {}
     if path and path.is_file():
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             name, sep, value = line.partition("=")
             if sep and name.strip() in {"QWEN_API_KEY", "DASHSCOPE_API_KEY", "QWEN_BASE_URL"}:
                 config[name.strip()] = value.strip().strip("'\"")
@@ -416,7 +416,7 @@ def main():
               "metrics": summary(rows), "cases": rows,
               "setup_provider_calls": len(events) - sum(row["request_count"] for row in rows)}
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     failures = {row["name"]: [name for name, passed in row["checks"].items() if not passed]
                 for row in rows if not all(row["checks"].values())}
     print(json.dumps({"metrics": report["metrics"], "failed_checks": failures}, ensure_ascii=False, indent=2))

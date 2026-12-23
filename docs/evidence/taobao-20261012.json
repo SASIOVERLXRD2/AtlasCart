@@ -1,0 +1,47 @@
+{
+  "collection_method": "用户登录后从可见淘宝/天猫详情页核对；未保存账户信息、cookie、地址或评价者信息",
+  "product_id": 1,
+  "local_price_cny": 26900,
+  "items": [
+    {
+      "title": "迪卡侬双肩背包MH100户外徒步包爬山旅行运动骑行轻量登山包ODAB",
+      "shop_name": "迪卡侬旗舰店",
+      "sku": "米白色-20L（skuId 5231590043692）",
+      "similarity_note": "同为轻量户外旅行/徒步双肩背包；淘宝页面所选为20L，本平台商品为15L可扩展，容量不同。 页面“已售”为商品链接整体销量，未提供所选规格的单独销量。",
+      "price_note": "平台加补后189.9元，优惠前199.9元，已享满80减10；另有支付宝限时立减8元未计入",
+      "price_cny": 18990,
+      "sales_text": "已售 3万+",
+      "source_url": "https://detail.tmall.com/item.htm?id=730016231388",
+      "captured_at": "2026-10-12T09:56:04.921824Z"
+    },
+    {
+      "title": "【23L/38L】骆驼户外轻便登山包女旅行徒步背包大容量旅游双肩包",
+      "shop_name": "骆驼官方旗舰店",
+      "sku": "【⭐s型支撑背负，轻量化860g⭐】芥末黄（skuId 6112454064073）",
+      "similarity_note": "同为轻量户外旅行/徒步双肩背包；链接含23L/38L款，所选轻量背负款未单独标容量，与本平台15L并非同规格。页面“已售”为链接整体销量。",
+      "price_note": "平台加补后264元，优惠前369元；已享满200减25、官方立减12%省45元、券满107减35；支付宝限时立减8元未计入",
+      "price_cny": 26400,
+      "sales_text": "已售 1万+",
+      "source_url": "https://detail.tmall.com/item.htm?id=736693654864",
+      "captured_at": "2026-10-12T09:58:31.409007+00:00"
+    }
+  ],
+  "excluded": [
+    {
+      "source_url": "https://detail.tmall.com/item.htm?id=736693654864",
+      "sku": "【23L】经典黑 J111",
+      "price_cny": 17900,
+      "reason": "实际活动价低于188.30元价格下限，不使用搜索卡片326元或优惠前价格替代"
+    }
+  ],
+  "screenshots": [
+    "taobao-decathlon-20261012.png",
+    "taobao-camel-20261012.png",
+    "taobao-comparison-live-20261012.png"
+  ],
+  "verification": {
+    "api_and_launcher_tests": 43,
+    "browser_regression": "passed",
+    "live_comparison": "两个真实记录已显示价格、优惠条件、销量原文、规格差异和来源链接"
+  }
+}

@@ -1,11 +1,12 @@
 // Runs against disposable services and a temporary database. No demo data is touched.
 const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
-const {mkdirSync} = require('node:fs');
+const {existsSync, mkdirSync} = require('node:fs');
 const path = require('node:path');
 const {chromium} = require('playwright');
 const root = path.resolve(__dirname, '..');
-const python = process.env.PYTHON || 'python3';
+const venvPython = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin', process.platform === 'win32' ? 'python.exe' : 'python');
+const python = process.env.PYTHON || (existsSync(venvPython) ? venvPython : (process.platform === 'win32' ? 'python' : 'python3'));
 const pythonServer = `
 import json, threading, tempfile, socket, base64, struct, zlib, hashlib, os
 os.environ['LANGFUSE_TRACING_ENABLED'] = 'false'
@@ -123,7 +124,7 @@ with tempfile.TemporaryDirectory() as directory:
   raw = base64.b64decode(png(color).split(',',1)[1])
   name = hashlib.sha256(raw).hexdigest()+'.png'
   (media / name).write_bytes(raw)
-  if i == 0: (media / (name+'.ai.json')).write_text('{"origin":"ai_generated"}')
+  if i == 0: (media / (name+'.ai.json')).write_text('{"origin":"ai_generated"}', encoding='utf-8')
   images.append(f'http://127.0.0.1:{api_port}/api/v1/media/{name}')
  conn=api.db()
  photos={1:'backpack.webp',5:'headphones.webp'}
@@ -133,7 +134,7 @@ with tempfile.TemporaryDirectory() as directory:
    raw=(api.ROOT / 'frontend' / 'assets' / 'auth' / photos[product_id]).read_bytes()
    name=hashlib.sha256(raw).hexdigest()+'.webp'
    (media / name).write_bytes(raw)
-   (media / (name+'.ai.json')).write_text('{"origin":"ai_generated"}')
+   (media / (name+'.ai.json')).write_text('{"origin":"ai_generated"}', encoding='utf-8')
    gallery=[f'http://127.0.0.1:{api_port}/api/v1/media/{name}',*images[1:]]
   conn.execute('UPDATE products SET images=? WHERE id=?',(json.dumps(gallery),product_id))
  conn.commit();conn.close()

@@ -1,0 +1,74 @@
+{
+  "verified_at": "2026-11-11T06:29:31.562486+00:00",
+  "environment": "verification",
+  "trace_count": 4,
+  "observations": 9,
+  "feedback_scores": [
+    "user_helpful",
+    "user_rating"
+  ],
+  "judge_scores": [
+    {
+      "value": 0.95,
+      "source": "EVAL"
+    },
+    {
+      "value": 1.0,
+      "source": "EVAL"
+    }
+  ],
+  "runs": [
+    {
+      "id": "RUN-AEE7188CCB",
+      "agent_type": "shopping_guide",
+      "langfuse_trace_id": "b6730b11505a2aea6f5f01db6c3b1b9e",
+      "latency_ms": 1446.79,
+      "usage": {
+        "model": "qwen-plus",
+        "source": "provider",
+        "prompt_tokens": 3532,
+        "completion_tokens": 41,
+        "total_tokens": 3573
+      }
+    },
+    {
+      "id": "RUN-CDBD067D24",
+      "agent_type": "shopping_guide",
+      "langfuse_trace_id": "cb9c6322ee59e5a7c0e28e7224a7ea7d",
+      "latency_ms": 2.9,
+      "usage": {
+        "model": null,
+        "source": "rules",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0
+      }
+    },
+    {
+      "id": "RUN-66B637DD38",
+      "agent_type": "customer_service",
+      "langfuse_trace_id": "df4cfce48ebc8c15e45f1040ba0931d5",
+      "latency_ms": 0.51,
+      "usage": {
+        "model": null,
+        "source": "rules",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0
+      }
+    },
+    {
+      "id": "RUN-9122C4BA87",
+      "agent_type": "product_listing",
+      "langfuse_trace_id": "9c27e96ea1724c82f35dc200151852ae",
+      "latency_ms": 8145.93,
+      "usage": {
+        "model": "qwen-plus",
+        "source": "provider",
+        "prompt_tokens": 133,
+        "completion_tokens": 349,
+        "total_tokens": 482
+      }
+    }
+  ]
+}

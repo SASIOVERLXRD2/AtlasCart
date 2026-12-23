@@ -126,7 +126,12 @@ for ((attempt=0; attempt<100; attempt++)); do
 done
 if [[ "$ready" != true ]]; then
   echo "启动失败，服务日志如下：" >&2
-  tail -n 20 .logs/backend.log .logs/frontend.log >&2
+  for log_file in .logs/backend.log .logs/frontend.log; do
+    if [[ -f "$log_file" ]]; then
+      echo "==> $log_file <==" >&2
+      tail -n 20 "$log_file" >&2 || true
+    fi
+  done
   exit 1
 fi
 

@@ -209,7 +209,7 @@ class CommerceApiTest(unittest.TestCase):
         self.assertEqual(product['images'], [image, *PRODUCT_IMAGES[1:]])
         self.assertEqual(product['image_origins'], ['merchant'] * 3)
         marker = app_module.DB_PATH.parent / 'media' / (image.rsplit('/', 1)[-1] + '.ai.json')
-        marker.write_text('{"origin":"ai_generated"}')
+        marker.write_text('{"origin":"ai_generated"}', encoding='utf-8')
         marked = self.client.get(f"/api/v1/store/products/{product['id']}").json()['data']
         self.assertEqual(marked['image_origins'], ['ai_generated', 'merchant', 'merchant'])
         updated = self.client.patch(f"/api/v1/merchant/products/{product['id']}", headers=self.merchant_headers,

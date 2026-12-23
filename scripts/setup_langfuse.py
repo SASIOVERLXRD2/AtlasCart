@@ -23,7 +23,7 @@ def main():
             LANGFUSE_INIT_USER_EMAIL="admin@atlascart.local",
             LANGFUSE_INIT_USER_PASSWORD=secrets.token_urlsafe(24),
         )
-        with os.fdopen(os.open(settings_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        with os.fdopen(os.open(settings_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
             stream.write("".join(f"{key}={value}\n" for key, value in settings.items()))
     load_dotenv(settings_file)
     app_settings = {
@@ -35,11 +35,11 @@ def main():
         "LANGFUSE_CAPTURE_CONTENT": "false",
     }
     env_file = ROOT / ".env"
-    existing = env_file.read_text() if env_file.exists() else ""
+    existing = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
     configured_keys = {line.split("=", 1)[0].strip() for line in existing.splitlines() if "=" in line}
     additions = {key: value for key, value in app_settings.items() if key not in configured_keys}
     if additions:
-        with os.fdopen(os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as stream:
+        with os.fdopen(os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as stream:
             stream.write("\n" + "".join(f"{key}={value}\n" for key, value in additions.items()))
     print("Local credentials: .env.langfuse (existing values preserved)")
     print("Start: docker compose --env-file .env.langfuse -f compose.langfuse.yml up -d")

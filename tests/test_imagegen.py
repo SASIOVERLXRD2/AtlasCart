@@ -26,7 +26,7 @@ class ProductImageTest(unittest.TestCase):
                 conn.row_factory = sqlite3.Row
                 product = dict(conn.execute("SELECT * FROM products WHERE id=1").fetchone())
             manifest = root / "catalog-manifest.json"
-            manifest.write_text(json.dumps({"products": [product], "expected_images": 3}))
+            manifest.write_text(json.dumps({"products": [product], "expected_images": 3}), encoding="utf-8")
             jobs = {f"product-001-{angle}.png": {"out": f"product-001-{angle}.png", "prompt": angle}
                     for angle in generator.ANGLES}
             requests = []

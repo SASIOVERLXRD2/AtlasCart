@@ -79,7 +79,7 @@ def main():
             "runs": [{**row, "usage": json.loads(row["usage"])} for row in runs],
         }
         evidence = api.ROOT / "docs" / "evidence" / "langfuse-current.json"
-        evidence.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        evidence.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({key: result[key] for key in ("trace_count", "observations", "feedback_scores", "judge_scores")}, ensure_ascii=False))
         print(f"Evidence: {evidence}")
     finally:

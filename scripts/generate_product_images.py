@@ -49,7 +49,7 @@ def generate(products, jobs, workers, interval):
     model = os.getenv("QWEN_IMAGE_MODEL", "")
     if not key or not model or not base.startswith("https://") or "{" in base:
         raise ValueError("Configure QWEN_API_KEY, QWEN_IMAGE_BASE_URL and QWEN_IMAGE_MODEL in .env")
-    manifest = json.loads(MANIFEST.read_text())
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     manifest.update(status="generating", mode="qwen_api", model=model, blocker=None)
     manifest.pop("dry_run_passed", None)
     manifest.setdefault("files", {})
@@ -64,7 +64,7 @@ def generate(products, jobs, workers, interval):
         )
         manifest["updated_at"] = now()
         temporary = MANIFEST.with_suffix(".tmp")
-        temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+        temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(MANIFEST)
 
     def run_product(product):
@@ -147,7 +147,7 @@ def generate(products, jobs, workers, interval):
 
 
 def import_reviewed(products, database, api_base):
-    manifest = json.loads(MANIFEST.read_text())
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     imported = set(manifest.get("imported_product_ids", []))
     with sqlite3.connect(database) as conn:
         conn.row_factory = sqlite3.Row
@@ -184,7 +184,9 @@ def import_reviewed(products, database, api_base):
                 (directory / name).write_bytes(raw)
                 (directory / (name + ".ai.json")).write_text(
                     json.dumps({"origin": "ai_generated", "model": manifest["files"][path.name]["model"],
-                                "generated_at": now(), "source_file": path.name}, ensure_ascii=False) + "\n")
+                                "generated_at": now(), "source_file": path.name}, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
             update(conn, product["id"], ProductUpdate(expected_version=current["version"], images=urls), now())
             imported.add(product["id"])
         conn.commit()
@@ -192,7 +194,7 @@ def import_reviewed(products, database, api_base):
     manifest["status"] = ("complete" if len(imported) == len(manifest["products"]) else
                           "blocked_model_access" if manifest.get("blocker") else "partially_imported")
     manifest["reviewed_at"] = now()
-    MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Imported {len(products)} products; {len(imported)} total", flush=True)
 
 
@@ -207,11 +209,11 @@ def main():
     args = parser.parse_args()
     if args.interval < 3.2:
         parser.error("--interval must be at least 3.2 seconds")
-    manifest = json.loads(MANIFEST.read_text())
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     products = [p for p in manifest["products"] if not args.product or p["id"] in args.product]
     if not products or (args.product and set(args.product) != {p["id"] for p in products}):
         parser.error("Unknown product ID")
-    jobs = {job["out"]: job for job in map(json.loads, (OUTPUT / "product-prompts.jsonl").read_text().splitlines())}
+    jobs = {job["out"]: job for job in map(json.loads, (OUTPUT / "product-prompts.jsonl").read_text(encoding="utf-8").splitlines())}
     if args.import_reviewed:
         import_reviewed(products, args.database, args.api_base)
     else:

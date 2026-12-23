@@ -26,8 +26,17 @@ flowchart LR
 先安装 `requirements.txt`。已有 `.venv` 且使用 uv 时可执行：
 
 ```bash
+# macOS / Linux
 uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python scripts/setup_langfuse.py
+docker compose --env-file .env.langfuse -f compose.langfuse.yml up -d
+docker compose --env-file .env.langfuse -f compose.langfuse.yml ps
+```
+
+```powershell
+# Windows PowerShell
+uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+.venv\Scripts\python.exe scripts\setup_langfuse.py
 docker compose --env-file .env.langfuse -f compose.langfuse.yml up -d
 docker compose --env-file .env.langfuse -f compose.langfuse.yml ps
 ```
@@ -39,7 +48,13 @@ Docker Desktop 必须运行。Web 绑定 `127.0.0.1:3000`，MinIO 绑定 `127.0.
 初始化脚本保留已有配置，只为应用 `.env` 追加缺失的 Langfuse 字段。若已有模板中的 `false` 或空字段，需要填写项目密钥并把 `LANGFUSE_TRACING_ENABLED` 改为 `true`。重启电商后端后配置生效：
 
 ```bash
+# macOS / Linux
 ./start.command
+```
+
+```powershell
+# Windows PowerShell
+.\start.bat
 ```
 
 停止观测服务且保留数据：

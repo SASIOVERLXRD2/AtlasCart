@@ -10,23 +10,58 @@
 
 ## 启动
 
-macOS 可直接双击仓库中的 `start.command`，也可以在终端执行：
+### macOS
+
+在 macOS 的 Finder 中双击项目根目录的 `一键启动前后端.command`，服务就绪后会自动打开 <http://localhost:5166>。请保持终端窗口打开，结束时在该窗口按 Ctrl+C 停止本次启动的服务。
+
+该入口直接调用 `start.command`，也可以在终端执行：
 
 ```bash
 ./start.command
 ```
 
-脚本固定使用前端 5166 和后端 8188，先验证端口上的服务是否为 AtlasCart：如果是当前版本的本项目服务就复用，检测到旧版本时尝试重启已识别的项目进程，不会误报端口冲突；如果是其他服务才会停止启动并提示。服务就绪后会自动打开带版本参数的默认浏览器地址，确保前端 HTML、JavaScript 和 CSS 使用当前文件，不被旧缓存覆盖。按 Ctrl+C 会停止本次启动的服务；任一服务意外退出时也会清理本次启动的另一服务。日志保存在 `.logs/backend.log` 和 `.logs/frontend.log`。
+### Windows
 
-自动化测试或不希望打开浏览器时可使用 `ATLAS_SKIP_BROWSER=1 ./start.command`。
+在 Windows 文件资源管理器中双击项目根目录的 `一键启动前后端.bat`，服务就绪后会自动打开 <http://localhost:5166>。请保持命令行窗口打开，结束时在该窗口按 Ctrl+C 停止本次启动的服务。
 
-脚本优先使用仓库的 `.venv/bin/python`（存在时），否则使用 `python3`。可通过 `PYTHON=/绝对路径/python ./start.command` 指定解释器。
+该入口直接调用 `start.bat`（内部使用 PowerShell 执行 `start.ps1`），也可以在命令提示符或 PowerShell 中执行：
+
+```powershell
+.\start.bat
+# 或直接执行 PowerShell 脚本
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
+```
+
+### 启动行为与环境变量
+
+脚本固定使用前端 5166 和后端 8188。检测到当前版本的 AtlasCart 服务时直接复用，检测到旧版本时尝试重启已识别的项目进程，遇到其他服务占用端口时会提示并退出。默认浏览器打开的网址带有时间戳参数，以避免使用旧缓存。任一服务意外退出时，脚本会清理本次启动的另一服务。日志保存在 `.logs/backend.log` 和 `.logs/frontend.log`。
+
+自动化测试或不希望打开浏览器时可设置 `ATLAS_SKIP_BROWSER=1`：
+
+```bash
+# macOS / Linux
+ATLAS_SKIP_BROWSER=1 ./start.command
+```
+
+```powershell
+# Windows PowerShell
+$env:ATLAS_SKIP_BROWSER="1"; .\start.bat
+```
+
+脚本在 macOS 上优先使用 `.venv/bin/python`（否则 `python3`），在 Windows 上优先使用 `.venv\Scripts\python.exe`（否则依次检测 `python`、`py -3`、`python3`）。也可通过 `PYTHON` 环境变量指定解释器（macOS：`PYTHON=/绝对路径/python ./start.command`；Windows PowerShell：`$env:PYTHON="C:\路径\python.exe"; .\start.bat`）。
 
 手动分别启动两个服务：
 
 ```bash
+# macOS / Linux
 python3 -m uvicorn backend.app:app --host 0.0.0.0 --port 8188
 python3 frontend/serve.py
+```
+
+```powershell
+# Windows PowerShell
+python -m uvicorn backend.app:app --host 0.0.0.0 --port 8188
+python frontend/serve.py
 ```
 
 访问 <http://localhost:5166>；后端健康检查为 <http://127.0.0.1:8188/api/v1/health>。前端 API 固定连接后端实际监听的 `127.0.0.1:8188`。
@@ -90,7 +125,13 @@ python3 frontend/serve.py
 复制 `.env.example` 为 `.env`，只在服务端填写真实密钥：
 
 ```bash
+# macOS / Linux
 cp .env.example .env
+```
+
+```powershell
+# Windows PowerShell
+Copy-Item .env.example .env
 ```
 
 - `QWEN_API_KEY` 或 `DASHSCOPE_API_KEY`：千问文本 API Key。默认模型 `qwen-plus` 用于组单、语义导购和商品详情生成。普通选品使用[百炼 JSON Object](https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output)、`temperature=0` 和非思考模式；仅明确拒绝结构化参数时，在原超时预算内降级请求一次，服务端仍执行同一校验。组单使用[百炼工具调用协议](https://www.alibabacloud.com/help/en/model-studio/qwen-function-calling)，每次最多 6 个模型轮次、总限时 18 秒，单轮受 `LLM_TIMEOUT` 限制。Qwen-Image 生图需要同地域的 `QWEN_IMAGE_BASE_URL`（业务空间端点）和 `QWEN_IMAGE_MODEL`。
@@ -103,7 +144,14 @@ cp .env.example .env
 本地 Langfuse 使用独立 Docker Compose，首次初始化后启动：
 
 ```bash
+# macOS / Linux
 .venv/bin/python scripts/setup_langfuse.py
+docker compose --env-file .env.langfuse -f compose.langfuse.yml up -d
+```
+
+```powershell
+# Windows PowerShell
+.venv\Scripts\python.exe scripts\setup_langfuse.py
 docker compose --env-file .env.langfuse -f compose.langfuse.yml up -d
 ```
 
@@ -177,7 +225,12 @@ frontend/media.js      共用原生文件选择、拖入、预览与移除
 frontend/details.js    评价、售后、Agent 详情与用量展示
 frontend/vendor/      本地 ECharts 5.6.0、Lucide 0.468.0、Embla 8.6.0 与许可证
 frontend/serve.py    5166 端口静态文件服务
-start.command        一键启动与进程清理（macOS 可双击）
+一键启动前后端.command  macOS 双击入口
+start.command        macOS/Linux 前后端启动与进程清理
+一键启动前后端.bat    Windows 双击入口
+start.bat            Windows 命令行/双击启动包装脚本
+start.ps1            Windows PowerShell 前后端启动与进程清理
+.gitattributes       跨平台脚本行尾规范（.command LF / .bat & .ps1 CRLF）
 tests/test_api.py    标准库 unittest 接口测试
 tests/test_launcher.py  一键启动脚本测试
 tests/test_observability.py  真实 Langfuse SDK 的 OTLP、评分、隐私及降级回归
