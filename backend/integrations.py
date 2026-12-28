@@ -7,6 +7,8 @@ demo deterministic, which also makes local tests independent from a network.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import hashlib
 import os
@@ -50,6 +52,37 @@ AMAP_JS_KEY = os.getenv("AMAP_JS_KEY", "")
 AMAP_SECURITY_CODE = os.getenv("AMAP_SECURITY_CODE", "")
 SHIP_FROM_ADDRESS = os.getenv("SHIP_FROM_ADDRESS", "上海市浦东新区世纪大道1号")
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+_qwen_override: ContextVar[dict | None] = ContextVar("qwen_override", default=None)
+
+
+@contextmanager
+def qwen_override(*, api_key: str | None = None, base_url: str | None = None,
+                  model: str | None = None, timeout: float | None = None):
+    """Temporarily override Qwen endpoint/credentials within the current execution context."""
+    current = dict(_qwen_override.get() or {})
+    if api_key is not None:
+        current["api_key"] = api_key
+    if base_url is not None:
+        current["base_url"] = base_url
+    if model is not None:
+        current["model"] = model
+    if timeout is not None:
+        current["timeout"] = timeout
+    token = _qwen_override.set(current)
+    try:
+        yield current
+    finally:
+        _qwen_override.reset(token)
+
+
+def _active_qwen_settings(model_override: str | None = None) -> tuple[str, str, str, float]:
+    ov = _qwen_override.get() or {}
+    exp_cfg = observability.current_experiment_config()
+    api_key = ov["api_key"] if "api_key" in ov else QWEN_API_KEY
+    base_url = ov["base_url"] if "base_url" in ov else QWEN_BASE_URL
+    model = model_override or ov.get("model") or exp_cfg.get("model_override") or QWEN_MODEL
+    timeout = float(ov["timeout"]) if "timeout" in ov else LLM_TIMEOUT
+    return api_key, base_url, model, timeout
 
 
 def runtime_revision() -> str:
@@ -65,29 +98,33 @@ def runtime_revision() -> str:
 
 
 def qwen_chat(messages: list[dict[str, str]], *, temperature: float = 0.2, usage: dict | None = None,
-              structured: bool = False) -> str | None:
+              structured: bool = False, prompt=None, model_override: str | None = None) -> str | None:
     """Call Qwen's OpenAI-compatible endpoint, returning None on integration failure."""
+    api_key, base_url, active_model, active_timeout = _active_qwen_settings(model_override)
     if usage is None:
         usage = {}
-    usage.update(model=QWEN_MODEL if QWEN_API_KEY else None,
-                 source="unavailable" if QWEN_API_KEY else "local_fallback",
-                 prompt_tokens=None if QWEN_API_KEY else 0,
-                 completion_tokens=None if QWEN_API_KEY else 0,
-                 total_tokens=None if QWEN_API_KEY else 0)
-    if not QWEN_API_KEY:
+    usage.update(model=active_model if api_key else None,
+                 source="unavailable" if api_key else "local_fallback",
+                 prompt_tokens=None if api_key else 0,
+                 completion_tokens=None if api_key else 0,
+                 total_tokens=None if api_key else 0)
+    if not api_key:
         return None
-    endpoint = QWEN_BASE_URL.rstrip("/") + "/chat/completions"
+    endpoint = base_url.rstrip("/") + "/chat/completions"
     parameters = ({"temperature": 0, "enable_thinking": False, "response_format": {"type": "json_object"}}
                   if structured else {"temperature": temperature})
-    headers = {"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"}
-    with observability.observation(
-        name="qwen.chat", as_type="generation", model=QWEN_MODEL,
-        model_parameters=parameters, input=observability.content(messages),
-    ) as generation:
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    obs_kwargs = {
+        "name": "qwen.chat", "as_type": "generation", "model": active_model,
+        "model_parameters": parameters, "input": observability.content(messages),
+    }
+    if prompt is not None:
+        obs_kwargs["prompt"] = getattr(prompt, "client", prompt)
+    with observability.observation(**obs_kwargs) as generation:
         try:
-            deadline = monotonic() + LLM_TIMEOUT
+            deadline = monotonic() + active_timeout
             while True:
-                body = json.dumps({"model": QWEN_MODEL, "messages": messages, **parameters}, ensure_ascii=False).encode()
+                body = json.dumps({"model": active_model, "messages": messages, **parameters}, ensure_ascii=False).encode()
                 request = Request(endpoint, data=body, headers=headers, method="POST")
                 remaining = deadline - monotonic()
                 if remaining <= 0:
@@ -148,15 +185,19 @@ def qwen_usage(payload):
     }
 
 
-async def qwen_tool_turn(client, messages, tools, *, remaining):
-    timeout = min(LLM_TIMEOUT, remaining)
-    body = {"model": QWEN_MODEL, "messages": messages, "tools": tools,
+async def qwen_tool_turn(client, messages, tools, *, remaining, prompt=None, model_override: str | None = None):
+    api_key, base_url, active_model, active_timeout = _active_qwen_settings(model_override)
+    timeout = min(active_timeout, remaining)
+    body = {"model": active_model, "messages": messages, "tools": tools,
             "parallel_tool_calls": False, "enable_thinking": False, "temperature": 0, "max_tokens": 512}
-    with observability.observation(name="qwen.bundle", as_type="generation", model=QWEN_MODEL) as generation:
+    obs_kwargs = {"name": "qwen.bundle", "as_type": "generation", "model": active_model}
+    if prompt is not None:
+        obs_kwargs["prompt"] = getattr(prompt, "client", prompt)
+    with observability.observation(**obs_kwargs) as generation:
         try:
             async def complete():
-                response = await client.post(QWEN_BASE_URL.rstrip("/") + "/chat/completions", json=body,
-                                             headers={"Authorization": f"Bearer {QWEN_API_KEY}"},
+                response = await client.post(base_url.rstrip("/") + "/chat/completions", json=body,
+                                             headers={"Authorization": f"Bearer {api_key}"},
                                              timeout=timeout)
                 response.raise_for_status()
                 return response.json()

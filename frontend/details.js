@@ -48,6 +48,16 @@ async function showAgentRun(id) {
       ['输入 Token',usage?.prompt_tokens??t('未记录')],['输出 Token',usage?.completion_tokens??t('未记录')],
       ['总 Token',usage?.total_tokens??t('未记录')],['处理步骤',data.trace.map(t).join('\n')],
       ...(data.content_visible?[['输入内容',data.input_text],['输出内容',data.output_text]]:[]),
-    ])+`<p class="form-note">${usageSource(usage)}</p>${data.content_visible?'':`<p class="form-note">${t('仅展示运行统计，其他账号的对话正文不公开。')}</p>`}`,'agent-run-detail');
+    ])+`<p class="form-note">${usageSource(usage)}</p>${data.content_visible?'':`<p class="form-note">${t('仅展示运行统计，其他账号的对话正文不公开。')}</p>`}<div class="lf-run-actions"><button class="outline-btn" id="run-curate-ds">${t('加入回归数据集')}</button><button class="outline-btn" id="run-enqueue-ann">${t('加入人工标注队列')}</button></div>`,'agent-run-detail');
+    $('#run-curate-ds').onclick=async e=>{
+      e.target.disabled=true;
+      try{await api(`/merchant/langfuse/datasets/from-run/${encodeURIComponent(id)}`,{method:'POST',body:JSON.stringify({})});toast(t('已加入回归数据集'));loadMerchant()}
+      catch(err){toast(err.message);e.target.disabled=false}
+    };
+    $('#run-enqueue-ann').onclick=async e=>{
+      e.target.disabled=true;
+      try{await api(`/merchant/langfuse/annotations/enqueue/${encodeURIComponent(id)}`,{method:'POST',body:JSON.stringify({reason:'商家工作台手动加入标注'})});toast(t('已加入人工标注队列'));loadMerchant()}
+      catch(err){toast(err.message);e.target.disabled=false}
+    };
   } catch(error) {if(error.name!=='AbortError')toast(error.message)}
 }

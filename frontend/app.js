@@ -40,7 +40,7 @@ function resetPrivateState(){
   state.pendingView='';state.conversations={shopping:'',support:''};state.chatChannel='shopping';state.chatBusy=false;state.memoryReady=true;state.searchHistoryRequest=(state.searchHistoryRequest||0)+1;state.compareRequest=(state.compareRequest||0)+1;
   state.catalogProducts=[];clearTimeout(window.catalogSearchTimer);
   clearMerchantData();
-  ['orders-list','favorites-list','merchant-kpis','merchant-orders','merchant-reviews','merchant-returns','agent-runs','agent-metrics','analytics','catalog-body','catalog-counts','listing-result'].forEach(id=>{const el=$(`#${id}`);if(el)el.innerHTML=''});
+  ['orders-list','favorites-list','merchant-kpis','merchant-orders','merchant-reviews','merchant-returns','agent-runs','agent-metrics','langfuse-lifecycle','analytics','catalog-body','catalog-counts','listing-result'].forEach(id=>{const el=$(`#${id}`);if(el)el.innerHTML=''});
   $('#favorite-count').textContent='0';
   $('#chat-messages').innerHTML='';addChat('你好！告诉我你想买什么、预算多少、准备寄到哪里？','assistant');
   $('#support-messages').innerHTML='';addChat('你好！请提供平台订单号或完整运单号，我可以查询订单、物流与退货退款进度。','assistant','support');
@@ -754,10 +754,10 @@ async function loadMerchant(){
   if(state.user?.role!=='merchant')return;
   try{
     const request=++state.merchantRequest;
-    const [d,o,a,runs,returns,products,recommendationStats,agentStats,reviews,drafts]=await Promise.all([
+    const [d,o,a,runs,returns,products,recommendationStats,agentStats,reviews,drafts,langfuseOverview]=await Promise.all([
       api('/merchant/dashboard'),api('/merchant/orders'),api('/merchant/analytics/overview'),api('/merchant/agent-runs?limit=50'),
       api('/merchant/returns'),api('/merchant/products'),api('/merchant/analytics/recommendations'),
-      api('/merchant/analytics/agents'),api('/merchant/reviews'),api('/merchant/listing-drafts')]);
+      api('/merchant/analytics/agents'),api('/merchant/reviews'),api('/merchant/listing-drafts'),api('/merchant/langfuse/overview')]);
     if(request!==state.merchantRequest)return;
     state.merchantProducts=products.data;renderProductData();renderListingDrafts(drafts.data);
     if(state.merchantPage==='listing')syncListingStep();
@@ -813,8 +813,152 @@ async function loadMerchant(){
       ['反馈评分',as.feedback_count?as.avg_score:t('暂无'),'star'],
     ].map(([label,value,icon])=>`<div class="kpi"><i data-lucide="${icon}"></i><small>${t(label)}</small><strong>${value}</strong></div>`).join('')}</div>
       <div class="metric-strip"><span>${t('推荐样本')} <b>${rs.samples}</b></span><span>${t('加购率')} <b>${rs.cart_add_rate}%</b></span><span>${t('购买率')} <b>${rs.purchase_rate}%</b></span><span>${t('平均置信度')} <b>${Math.round(as.avg_confidence*100)}%</b></span><span>${t('有帮助率')} <b>${as.feedback_count?as.helpful_rate+'%':t('暂无')}</b></span><span>${t('模型调用失败')} <b>${monitor.model_failures} / ${monitor.model_calls}</b></span><span>${t('本地兜底次数')} <b>${monitor.fallback_count}</b></span><span>${t('用量未知运行')} <b>${monitor.unknown_usage_runs||0}</b></span><span>${t(as.langfuse.capture_content?'正文采集已开启':'正文采集已关闭')}</span></div>`;
+    renderLangfuseLifecycle(langfuseOverview.data);
     lucide.createIcons();
   }catch(error){toast(error.message)}
+}
+function renderLangfuseLifecycle(lf){
+  const host=$('#langfuse-lifecycle');
+  if(!host||!lf)return;
+  const p=lf.pillars||{};
+  const stages=[
+    ['Trace','ONLINE',`${p.trace?.traced_runs??0}/${p.trace?.total_runs??0} traces · ${p.trace?.managed_prompts??0} prompts`,p.trace?.ready],
+    ['Monitor','ONLINE',`${p.monitor?.feedback_count??0} ${t('反馈')} · ${t(p.monitor?.capture_content?'正文开启':'正文关闭')}`,p.monitor?.ready],
+    ['Build datasets','OFFLINE',`${p.datasets?.dataset_count??0} ${t('数据集')} · ${p.datasets?.item_count??0} ${t('用例')}`,p.datasets?.ready],
+    ['Experiment','OFFLINE',`${p.experiment?.experiment_count??0} ${t('次实验')}${p.experiment?.latest_pass_rate!=null?` · ${Math.round(p.experiment.latest_pass_rate*100)}%`:''}`,p.experiment?.ready],
+    ['Evaluate','OFFLINE',`${p.evaluate?.pending_annotations??0} ${t('待标注')} · ${p.evaluate?.deployments??0} ${t('次发布')}`,p.evaluate?.ready],
+  ];
+  const datasetOptions=(lf.datasets?.length?lf.datasets:[
+    {name:'atlascart-shopping-guide-tests'},{name:'atlascart-customer-service-tests'},{name:'atlascart-product-listing-tests'}
+  ]).map(ds=>`<option value="${escapeHtml(ds.name)}">${escapeHtml(ds.name)}</option>`).join('');
+  const promptKeyFor=agent=>agent==='product_listing'?'product_listing':'shopping_guide';
+  host.innerHTML=`
+    <div class="lf-header">
+      <div><h3>${t('Langfuse 全生命周期闭环')}</h3><p class="form-note">${t('在线追踪与监控 → 离线构建数据集 → 变体实验 → 评估标注 → 质量门禁发布')}</p></div>
+      <div class="lf-actions">
+        <button class="outline-btn" id="lf-sync-prompts">${t('同步 Prompts')}</button>
+        <button class="outline-btn" id="lf-sync-datasets">${t('同步测试数据集')}</button>
+      </div>
+    </div>
+    <div class="lf-stages">${stages.map(([name,mode,detail,ready])=>`
+      <div class="lf-stage ${ready?'ready':''}">
+        <span class="lf-badge ${mode==='ONLINE'?'online':'offline'}">${mode}</span>
+        <strong>${escapeHtml(name)}</strong>
+        <small>${escapeHtml(detail)}</small>
+      </div>`).join('')}
+    </div>
+    <form id="lf-exp-form" class="lf-exp-form">
+      <label>${t('数据集')}<select name="dataset_name">${datasetOptions}</select></label>
+      <label>${t('Prompt 变体')}<select name="prompt_label"><option value="production">production</option><option value="concise">concise</option><option value="strict_guardrail">strict_guardrail</option></select></label>
+      <label>${t('模型变体')}<select name="model_variant"><option value="deterministic-http">deterministic-http</option><option value="qwen-plus">qwen-plus</option><option value="no_llm">no_llm</option></select></label>
+      <label>${t('代码变体')}<select name="code_variant"><option value="standard">standard</option><option value="rules_only">rules_only</option></select></label>
+      <button class="primary-btn" type="submit" id="lf-run-exp">${t('运行离线实验')}</button>
+    </form>
+    <div class="lf-grid">
+      <div class="lf-card">
+        <div class="lf-card-head"><h4>${t('离线实验与质量门禁发布')}</h4>${(lf.experiments||[]).length>=2?`<button class="outline-btn" id="lf-compare-exp">${t('对比最近两次')}</button>`:''}</div>
+        ${(lf.experiments||[]).length?`<div class="lf-list">${lf.experiments.slice(0,6).map(exp=>`
+          <div class="lf-row">
+            <div><b>${escapeHtml(exp.run_name)}</b><small>${escapeHtml(exp.dataset_name)} · ${escapeHtml(exp.prompt_label)} / ${escapeHtml(exp.model_variant)} / ${escapeHtml(exp.code_variant)}</small></div>
+            <div class="lf-row-right">
+              <span class="status-chip ${exp.pass_rate>=0.9?'green':'orange'}">${Math.round(exp.pass_rate*100)}% (${exp.pass_count}/${exp.item_count})</span>
+              ${exp.agent_type!=='customer_service'?`<button class="outline-btn" data-lf-promote="${escapeHtml(exp.id)}" data-lf-prompt="${promptKeyFor(exp.agent_type)}" data-lf-label="${escapeHtml(exp.prompt_label)}">${t('发布生产')}</button>`:''}
+            </div>
+          </div>`).join('')}</div>`:`<p class="form-note">${t('尚未运行离线实验，请先同步数据集并启动实验。')}</p>`}
+      </div>
+      <div class="lf-card">
+        <div class="lf-card-head"><h4>${t('人工标注队列（Annotation）')}</h4><small>${p.evaluate?.pending_annotations??0} ${t('待标注')}</small></div>
+        ${(lf.annotations||[]).length?`<div class="lf-list">${lf.annotations.slice(0,6).map(ann=>`
+          <div class="lf-row">
+            <div><b>${escapeHtml(ann.id)} · ${runType(ann.agent_type)}</b><small data-user-content>${escapeHtml(ann.reason||ann.input_summary)}</small></div>
+            <div class="lf-row-right">
+              <span class="status-chip ${ann.status==='COMPLETED'?'green':'orange'}">${ann.status==='COMPLETED'?`${ann.quality_score}/5 · ${ann.verdict}`:t('待标注')}</span>
+              ${ann.status==='PENDING'?`<button class="outline-btn" data-lf-annotate="${escapeHtml(ann.id)}">${t('人工标注')}</button>`:''}
+            </div>
+          </div>`).join('')}</div>`:`<p class="form-note">${t('暂无待标注记录。实验失败项或差评运行会自动进入队列。')}</p>`}
+      </div>
+    </div>`;
+  $('#lf-sync-prompts').onclick=async e=>{
+    e.target.disabled=true;
+    try{const res=await api('/merchant/langfuse/prompts/sync',{method:'POST'});toast(`${t('已同步 Prompts')}: ${res.data.prompts.length}`);await loadMerchant()}
+    catch(err){toast(err.message);e.target.disabled=false}
+  };
+  $('#lf-sync-datasets').onclick=async e=>{
+    e.target.disabled=true;
+    try{const res=await api('/merchant/langfuse/datasets/sync',{method:'POST',body:JSON.stringify({include_full_shopping:false})});toast(`${t('已同步数据集')}: ${res.data.datasets.length}`);await loadMerchant()}
+    catch(err){toast(err.message);e.target.disabled=false}
+  };
+  $('#lf-exp-form').onsubmit=async e=>{
+    e.preventDefault();
+    const btn=$('#lf-run-exp');btn.disabled=true;
+    const payload=Object.fromEntries(new FormData(e.target));
+    try{
+      const res=await api('/merchant/langfuse/experiments/run',{method:'POST',body:JSON.stringify(payload)});
+      toast(`${t('实验完成')}: ${Math.round(res.data.pass_rate*100)}% (${res.data.pass_count}/${res.data.item_count})`);
+      await loadMerchant();
+    }catch(err){toast(err.message);btn.disabled=false}
+  };
+  const compareBtn=$('#lf-compare-exp');
+  if(compareBtn){
+    compareBtn.onclick=async ()=>{
+      const [cand,base]=lf.experiments;
+      try{
+        const res=await api(`/merchant/langfuse/experiments/compare?baseline_id=${encodeURIComponent(base.id)}&candidate_id=${encodeURIComponent(cand.id)}`);
+        const d=res.data;
+        showRecordDetail('实验对比报告',detailFields([
+          ['基线实验',`${d.baseline.run_name} (${Math.round(d.baseline.pass_rate*100)}%)`],
+          ['候选实验',`${d.candidate.run_name} (${Math.round(d.candidate.pass_rate*100)}%)`],
+          ['通过率变化',`${d.pass_rate_delta>=0?'+':''}${Math.round(d.pass_rate_delta*1000)/10}%`],
+          ['平均耗时变化',d.latency_delta_ms==null?t('未记录'):`${d.latency_delta_ms>=0?'+':''}${d.latency_delta_ms} ms`],
+          ['改进用例',d.improved_items.join(', ')||t('无')],
+          ['退化用例',d.regressed_items.join(', ')||t('无')],
+          ['决策建议',d.recommendation==='promote'?t('通过门禁，可发布生产'):t('存在退化，建议继续迭代')],
+        ]));
+      }catch(err){toast(err.message)}
+    };
+  }
+  $$('[data-lf-promote]',host).forEach(btn=>btn.onclick=async ()=>{
+    btn.disabled=true;
+    try{
+      const res=await api(`/merchant/langfuse/prompts/${encodeURIComponent(btn.dataset.lfPrompt)}/promote`,{
+        method:'POST',body:JSON.stringify({source_label:btn.dataset.lfLabel,experiment_id:btn.dataset.lfPromote,min_pass_rate:0.9})
+      });
+      toast(`${t('已发布到生产')}: ${res.data.langfuse_name} (${res.data.status})`);
+      await loadMerchant();
+    }catch(err){toast(err.message);btn.disabled=false}
+  });
+  $$('[data-lf-annotate]',host).forEach(btn=>btn.onclick=()=>{
+    const ann=(lf.annotations||[]).find(x=>x.id===btn.dataset.lfAnnotate);
+    if(!ann)return;
+    $('#modal').classList.remove('hidden');
+    $('#modal-content').innerHTML=`<h2>${t('人工标注')} · ${escapeHtml(ann.id)}</h2>
+      ${detailFields([['Agent',runType(ann.agent_type)],['原因',ann.reason],['输入摘要',ann.input_summary],['输出摘要',ann.output_summary]])}
+      <form id="lf-ann-form" class="form-grid">
+        <label>${t('质量评分 (1-5)')}<select name="quality_score"><option value="5">5</option><option value="4">4</option><option value="3" selected>3</option><option value="2">2</option><option value="1">1</option></select></label>
+        <label>${t('审核结论')}<select name="verdict"><option value="pass">pass</option><option value="needs_fix" selected>needs_fix</option><option value="escalate">escalate</option></select></label>
+        <label>${t('标注说明')}<textarea name="comment" rows="3" maxlength="500" placeholder="记录问题类型或改进建议…"></textarea></label>
+        ${ann.run_id?`<label class="checkbox-inline"><input type="checkbox" name="promote_to_dataset" value="true"> ${t('同步加入回归数据集')}</label>`:''}
+        <div class="form-actions"><button type="button" class="outline-btn" id="lf-ann-cancel">${t('取消')}</button><button class="primary-btn">${t('提交标注并同步 Langfuse')}</button></div>
+      </form>`;
+    $('#lf-ann-cancel').onclick=()=>$('#modal').classList.add('hidden');
+    $('#lf-ann-form').onsubmit=async e=>{
+      e.preventDefault();
+      const fd=new FormData(e.target);
+      try{
+        await api(`/merchant/langfuse/annotations/${encodeURIComponent(ann.id)}/submit`,{
+          method:'POST',body:JSON.stringify({
+            quality_score:Number(fd.get('quality_score')),
+            verdict:fd.get('verdict'),
+            comment:fd.get('comment')||'',
+            promote_to_dataset:fd.get('promote_to_dataset')==='true',
+          })
+        });
+        $('#modal').classList.add('hidden');
+        toast(t('人工标注已提交并同步'));
+        await loadMerchant();
+      }catch(err){toast(err.message)}
+    };
+  });
 }
 const CARRIERS=['顺丰国际','EMS 国际','中通国际','圆通国际','京东物流','菜鸟无忧物流','DHL Express','FedEx','UPS','日本邮政'];
 function carrierOptions(){return `<datalist id="carrier-options">${CARRIERS.map(name=>`<option value="${name}"></option>`).join('')}</datalist>`}

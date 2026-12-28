@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from backend.integrations import QWEN_API_KEY, QWEN_BASE_URL, QWEN_MODEL
+from backend import observability
 from langfuse import Langfuse
 from langfuse.api.evaluators.types.create_evaluator_request import CreateEvaluatorRequest_LlmAsJudge
 
@@ -78,7 +79,12 @@ def main():
             rule = client.api.evaluation_rules.create(**settings)
         else:
             rule = client.api.evaluation_rules.update(rule.id, **settings)
-        print(f"Evaluator: {evaluator.id}; rule: {rule.id}; enabled: {rule.enabled}; sampling: {args.sampling}")
+        score_configs = observability.ensure_score_configs(client)
+        ann_queue = observability.ensure_annotation_queue(lf_client=client)
+        print(
+            f"Evaluator: {evaluator.id}; rule: {rule.id}; enabled: {rule.enabled}; sampling: {args.sampling}; "
+            f"score_configs: {len(score_configs)}; annotation_queue: {ann_queue.get('queue_id') or ann_queue.get('reason')}"
+        )
     finally:
         client.shutdown()
 

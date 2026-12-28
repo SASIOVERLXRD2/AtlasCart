@@ -1,0 +1,259 @@
+{
+  "verified_at": "2026-12-28T02:19:20.478428+00:00",
+  "langfuse": {
+    "state": "configured",
+    "capture_content": false,
+    "prompt_management": true,
+    "prompt_label": "production",
+    "environment": "verification"
+  },
+  "pillar_1_trace_and_prompts": {
+    "prompts_synced": [
+      {
+        "key": "shopping_guide",
+        "name": "atlascart-shopping-guide",
+        "label": "production",
+        "version": 1,
+        "synced": true,
+        "status": "unchanged"
+      },
+      {
+        "key": "shopping_guide",
+        "name": "atlascart-shopping-guide",
+        "label": "concise",
+        "version": 2,
+        "synced": true,
+        "status": "unchanged"
+      },
+      {
+        "key": "shopping_guide",
+        "name": "atlascart-shopping-guide",
+        "label": "strict_guardrail",
+        "version": 3,
+        "synced": true,
+        "status": "unchanged"
+      },
+      {
+        "key": "shopping_bundle",
+        "name": "atlascart-shopping-bundle",
+        "label": "production",
+        "version": 1,
+        "synced": true,
+        "status": "unchanged"
+      },
+      {
+        "key": "shopping_bundle",
+        "name": "atlascart-shopping-bundle",
+        "label": "strict_guardrail",
+        "version": 2,
+        "synced": true,
+        "status": "unchanged"
+      },
+      {
+        "key": "product_listing",
+        "name": "atlascart-product-listing",
+        "label": "production",
+        "version": 1,
+        "synced": true,
+        "status": "unchanged"
+      },
+      {
+        "key": "product_listing",
+        "name": "atlascart-product-listing",
+        "label": "strict_guardrail",
+        "version": 2,
+        "synced": true,
+        "status": "unchanged"
+      }
+    ],
+    "remote_prompts": [
+      "atlascart-product-listing",
+      "atlascart-shopping-bundle",
+      "atlascart-shopping-guide"
+    ],
+    "online_guide_run_id": "RUN-3F3D1A54C7",
+    "online_listing_run_id": "RUN-9F47737ACF"
+  },
+  "pillar_2_monitor": {
+    "score_configs": [
+      "human_annotation_quality",
+      "human_annotation_verdict",
+      "user_helpful",
+      "user_rating"
+    ],
+    "annotation_queue": {
+      "available": true,
+      "queue_id": "cmy6ne3zz0005rt5046mtdyrg",
+      "name": "atlascart-human-review",
+      "status": "existing"
+    }
+  },
+  "pillar_3_build_datasets": {
+    "feature_datasets": [
+      {
+        "name": "atlascart-shopping-guide-tests",
+        "agent_type": "shopping_guide",
+        "item_count": 24,
+        "synced_remote": true,
+        "synced_items": 24
+      },
+      {
+        "name": "atlascart-customer-service-tests",
+        "agent_type": "customer_service",
+        "item_count": 8,
+        "synced_remote": true,
+        "synced_items": 8
+      },
+      {
+        "name": "atlascart-product-listing-tests",
+        "agent_type": "product_listing",
+        "item_count": 6,
+        "synced_remote": true,
+        "synced_items": 6
+      }
+    ],
+    "curated_online_item": {
+      "id": "run-RUN-9F47737ACF",
+      "dataset_name": "atlascart-production-feedback",
+      "run_id": "RUN-9F47737ACF",
+      "source_trace_id": "7aaa6bab5af9f3649c3213be574ceb4a",
+      "content_captured": true,
+      "synced_remote": true
+    },
+    "remote_datasets": [
+      "atlascart-customer-service-tests",
+      "atlascart-product-listing-tests",
+      "atlascart-production-feedback",
+      "atlascart-shopping-guide-tests"
+    ]
+  },
+  "pillar_4_experiment": {
+    "shopping_standard": {
+      "id": "EXP-5A78E9843E",
+      "run_name": "verify-shopping-production-20261228-021913",
+      "pass_count": 10,
+      "item_count": 10,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 9.99,
+      "synced_remote": true
+    },
+    "shopping_rules_only": {
+      "id": "EXP-C4A269BD0B",
+      "run_name": "verify-shopping-rules-only-20261228-021914",
+      "pass_count": 9,
+      "item_count": 10,
+      "pass_rate": 0.9,
+      "avg_latency_ms": 9.73,
+      "synced_remote": true
+    },
+    "support_standard": {
+      "id": "EXP-79EDCCAB13",
+      "run_name": "verify-support-production-20261228-021916",
+      "pass_count": 8,
+      "item_count": 8,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 3.27,
+      "synced_remote": true
+    },
+    "listing_standard": {
+      "id": "EXP-A3CA8B0DEA",
+      "run_name": "verify-listing-production-20261228-021917",
+      "pass_count": 6,
+      "item_count": 6,
+      "pass_rate": 1.0,
+      "avg_latency_ms": 8.51,
+      "synced_remote": true
+    },
+    "remote_experiments_count": 4,
+    "remote_experiments": [
+      {
+        "id": "ff65d447e7157242",
+        "name": "verify-listing-production-20261228-021917"
+      },
+      {
+        "id": "974cc1fb5d9b59f0",
+        "name": "verify-support-production-20261228-021916"
+      },
+      {
+        "id": "26654d9c6611cde7",
+        "name": "verify-shopping-rules-only-20261228-021914"
+      },
+      {
+        "id": "59c55c4c1aa85dff",
+        "name": "verify-shopping-production-20261228-021913"
+      }
+    ]
+  },
+  "pillar_5_evaluate_iterate_deploy": {
+    "comparison": {
+      "baseline": {
+        "id": "EXP-C4A269BD0B",
+        "run_name": "verify-shopping-rules-only-20261228-021914",
+        "prompt_label": "strict_guardrail",
+        "model_variant": "deterministic-http",
+        "code_variant": "rules_only",
+        "pass_rate": 0.9,
+        "avg_latency_ms": 9.73
+      },
+      "candidate": {
+        "id": "EXP-5A78E9843E",
+        "run_name": "verify-shopping-production-20261228-021913",
+        "prompt_label": "production",
+        "model_variant": "deterministic-http",
+        "code_variant": "standard",
+        "pass_rate": 1.0,
+        "avg_latency_ms": 9.99
+      },
+      "pass_rate_delta": 0.1,
+      "latency_delta_ms": 0.26,
+      "shared_items": 10,
+      "improved_items": [
+        "shopping-actual-no-match"
+      ],
+      "regressed_items": [],
+      "still_failing_items": [],
+      "recommendation": "promote"
+    },
+    "annotation_submitted": {
+      "id": "ANN-64E2862555",
+      "status": "COMPLETED",
+      "quality_score": 4,
+      "verdict": "pass",
+      "comment": "Verified human annotation synced to Langfuse scores.",
+      "trace_id": "61e7bef27393c5b0e251c25932cd01f6",
+      "score_synced": true,
+      "curated": null,
+      "reviewed_at": "2026-12-28T02:19:19+00:00"
+    },
+    "remote_annotation_queues": [
+      "atlascart-human-review"
+    ],
+    "remote_score_names": [
+      "avg_latency_ms",
+      "card_presence",
+      "expected_products",
+      "fact_grounding",
+      "failed_count",
+      "multilingual_completeness",
+      "overall_pass",
+      "pass_rate",
+      "price_stock_integrity",
+      "safety_boundary",
+      "scope_and_auth"
+    ],
+    "prompt_deployment": {
+      "id": "DEP-CCB698CAC6",
+      "prompt_key": "shopping_guide",
+      "langfuse_name": "atlascart-shopping-guide",
+      "version": 1,
+      "source_label": "production",
+      "target_label": "production",
+      "experiment_id": "EXP-5A78E9843E",
+      "pass_rate": 1.0,
+      "min_pass_rate": 0.9,
+      "synced_remote": true,
+      "status": "promoted",
+      "created_at": "2026-12-28T02:19:19+00:00"
+    }
+  }
+}
